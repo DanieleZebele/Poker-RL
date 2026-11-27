@@ -1518,6 +1518,47 @@ def test_the_next_snapshot_starts_from_the_rating_the_previous_one_earned(tmp_pa
     assert trainer.learner_rating == 1655.0
 
 
+def test_the_snapshot_that_stops_the_run_is_not_published_its_weights_are_the_final_model(
+    tmp_path, monkeypatch
+):
+    """One set of weights under one label: the run publishes these as its final model next."""
+    from pokerlab.rl import benchmark as benchmark_module
+    from pokerlab.rl.early_stop import EarlyStop
+    from pokerlab.rl.pool_registry import parse_k_schedule
+    from pokerlab.rl.train import publish_snapshot
+
+    readings = iter([5.0, 4.0, 4.5])
+
+    def fake_rate(model, directory, mix, **kwargs):
+        return benchmark_module.BenchmarkRating(
+            bb_per_100=next(readings), sessions=kwargs["sessions"], hands=700, opponents=3,
+            rating_after=1650.0, games_after=kwargs["games"] + kwargs["sessions"],
+        )
+
+    monkeypatch.setattr(benchmark_module, "rate_against_benchmark", fake_rate)
+    monkeypatch.setattr("pokerlab.rl.train.write_snapshot", lambda *a, **k: None)
+    trainer = _snapshot_trainer()
+    (tmp_path / "scratch").mkdir()
+    stop = EarlyStop(patience=2)
+    labels = []
+    for iteration in (1, 2, 3):
+        trainer.train_iteration()
+        labels.append(
+            publish_snapshot(
+                _snapshot_args(tmp_path), trainer, fixed_mix(3),
+                run_id=f"20261014-12000{iteration}", k_schedule=parse_k_schedule("0:16"),
+                early_stop=stop,
+            )
+        )
+
+    assert labels[0] is not None and labels[1] is not None and labels[2] is None
+    assert stop.triggered and stop.best == 5.0 and stop.best_iteration == 1
+    assert len(list((tmp_path / "models").glob("*.pt"))) == 2
+    # The rating the anchors gave is the learner's: the final pass starts from it.
+    assert trainer.learner_rating == 1650.0
+    assert not list((tmp_path / "scratch").glob("*"))
+
+
 def test_a_snapshot_with_no_anchors_to_rate_it_is_not_published(tmp_path, monkeypatch):
     from pokerlab.rl import benchmark as benchmark_module
     from pokerlab.rl.pool_registry import parse_k_schedule

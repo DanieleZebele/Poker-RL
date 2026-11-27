@@ -6,5 +6,5 @@
 pool_models = 50
 
 # [fleet]
-worker_ceiling = 5
+worker_ceiling = 3
 collect_workers = 30     # forked copies of each worker that play its hands

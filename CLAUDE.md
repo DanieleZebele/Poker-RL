@@ -235,8 +235,9 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   `studies/belief`, see its section), from the hand's actions, the seat's position and stack, the
   board, the cards I see (which nobody else holds) and the table's **memory** of that player.
   - **Frozen, in the model, from one file**: `[network] belief_model` (`belief_evaluator/
-    belief-memory-v3.pt` since 2026-11-18, the network trained on our models and on real hands, see
-    "Belief on models and on real players"; exported by `studies/belief/belief_export.py`) is copied
+    belief-memory-v4.pt` since 2026-11-26, v3 from 2026-11-18; both trained on our models and on real
+    hands, see "Belief on models and on real players" and "A belief for the store of today"; exported by
+    `studies/belief/belief_export.py`) is copied
     into every version-5 network built (`train.build_network`, `PokerActorCritic(belief=)`: weights in
     `belief_net`, shape and the file's fingerprint in `model.belief` and the checkpoint), like the
     equity encoder: a published model is self-contained. It must have been trained on
@@ -285,6 +286,17 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
     started together, **every oracle arm is ahead of `off` by +8 to +12 bb/100 at i40** (+44 to +62 at
     i20; `off` started at 12, the oracle arms at 7-9), and the variants are not told apart. Pass
     `--belief-oracle 0` for a control: the file's starting point is not off.
+    **E10** (`e10/`, 2026-11-25, from the #1 of version 5, `zebele-slaves-9-gen0022-w00-agent-20261123-115107`,
+    rated 2082, resumed with the fleet's settings, 200 iterations, 2 seeds; bb/100 against the anchors on
+    the same 300 sessions, parent +34.4): `off` 31.5 at i100 / 30.0 at i200, `sched` (0.5 falling to 0 at
+    i100) 27.7 / 31.2, **`fixed15` (0.15 held all run) 26.0 / 21.8**, -8 at i200 paired by seed with `off`
+    (-9.8 and -6.6) and getting worse the longer it is held: a policy trained on beliefs partly true
+    learns to lean on them, and at the table they never are. **An oracle must reach 0 well before a model
+    is published.** From a trained parent the falling one costs while it is on (i100 -3.7 against `off`)
+    and is level with `off` once it is gone: it pays from scratch (E8, E9), not on an inherited model.
+    Every arm ends below the parent (as in P3). The fleet's lineages had drifted to
+    `belief_oracle_iterations` 1098 on some workers, above the run's 1000 iterations: their final model
+    is published with the oracle still on.
   - **What the network is fed is what it was trained on**: the tokens are one function for the study
     and for play (`belief_inputs.action_tokens`; `studies/belief/belief_records.py` imports it), and
     the export drops the study's statistics columns, which multiplied zeros: on a real test session the
@@ -293,7 +305,16 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
     at version 3, 15.9 at version 5 (2.1x), ~0.8 ms a decision of which the GRU over the hand's tokens
     (run only over the tokens that came since the last question, `_summaries`), the context MLP and
     the 1326-combo softmax; the combos' features are remembered per board (`BOARD_CACHE_SIZE`). In a
-    fleet still mostly version 3 only the learner's seats pay it. **Whether it plays better is not
+    fleet still mostly version 3 only the learner's seats pay it.
+  - **That cache is one per process, shared by every reader on the same weights**
+    (`belief.shared_board_cache`, keyed by `combo_weights_fingerprint`: a digest of the encoder and
+    the belief network's `class_embedding`/`psi`, so readers share it only when they compute the same
+    numbers). It used to be one per reader, and there is a reader per `policy_fn` (the learner has
+    one per seat in a rated pass, every pool model one): full, a reader's cache is ~31 MB of tensors
+    (~51 MB resident), a 9-handed session of 1,000 hands grew a process by ~400 MB, and a forked
+    copy of a rated pass kept the caches of every model it had seated. With 30 copies per worker
+    that was ~20 GB per worker in validation, which is what froze slaves-8 on 2026-11-27 (two of its
+    three workers in validation at once). Pinned in `test_rl_belief.py`. **Whether it plays better is not
     measured.**
 - **`encode_observation` takes `big_blind` and `starting_stack` as keyword
   arguments** because `Observation` deliberately carries no table config. Do
@@ -566,6 +587,24 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   `run_label`. Cost: the pass plays `snapshot_benchmark_sessions` x 1,000 hands per snapshot (500
   sessions = 0.5M hands, ~19 snapshots over 2,000 iterations), and the store grows by that many
   near-duplicate models per run, which `pick_parents` can draw as parents like any other.
+- **Early stopping on the snapshots** (`rl/early_stop.py`, `--early-stop-patience`,
+  `--early-stop-min-iterations`, `[training]` of `config.toml`: 5 and 800 since 2026-11-26, with
+  `iterations` raised to 3000 as the cap; forwarded by `poker-loop`; 0 = off). Each snapshot's bb/100
+  against the anchors is a reading; a run stops when `patience` readings in a row have not beaten the
+  best earlier one, never before the minimum nor before the oracle ends (`effective_min_iterations`).
+  The snapshot that stops the run is **not** published: its weights are the final model, which the run
+  publishes next with its own pass (started from the rating that snapshot earned), so one set of
+  weights has one label. The published model records `early_stop` (patience, minimum, stopped, best
+  bb/100 and its iteration). Why patience and not a slope: consecutive 1,000-session snapshots at a
+  plateau differ by ~2 bb/100 (sd), so a slope over a few points is noise. **Measured on the curves in
+  the worker logs**: the 39 from-scratch version-3 runs of October (2,000 iterations) rose from +7.5 at
+  i100 to +13.0 at i1000 and gained +1.4 bb/100 in the next 1,000; on the 16 that reached i1900, patience
+  3/4/5/6 would have lost 1.8/1.4/0.7/0.4 bb/100 against running on and saved 41/35/21/11% of the
+  iterations. The 20 from-scratch version-5 runs of 2026-11-18/21 (oracle 0.5 over ~500) went -7.2,
+  +2.5, +12.0, +17.3, +18.7 at i100/300/500/700/900 and were still rising at their cap of 1,000 (+4.9
+  from i500-600 to i800-900, 18 of 20); none would have stopped. Their snapshot at i700 correlates 0.90
+  with the final result, i500 0.75. **The loop is still by generations**: a worker that stops early
+  fills the wait with Elo passes, it does not start a new run.
   If a run dies before it can publish, the loop's sweep publishes the scratch
   file from the sidecar (see "Continuous training loop"). The name carries the
   machine (`--machine`) and, from `poker-loop`, the generation and worker
@@ -875,6 +914,26 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   to -330 bb/100 against -50 to -100 for the rest, one seed at -395 against the anchors at i25) and costs ~3x
   the time. One million hands a run, from scratch: whether a larger network pays over a fleet lineage's tens
   of millions is not measured.
+- **P2: the literature's tricks, from scratch** (`p2/`, 2026-11-19/20; P1's setup and seeds, so P1's `base` is the
+  control, paired by seed; oracle `mix` 0.5 falling to 0 at i50). bb/100 at i25/i50/i75/i100, and the paired
+  difference from `base` at i100: `res` (residual trunks at the base shape) -6.6/+5.1/+3.4/+9.3, +1.6 +- 0.2;
+  `res-large` (residual at 1024/5/256/3) +2.1/+9.1/+9.5/+10.6, +2.9 +- 3.0; `dualclip` 3 -12.3/+3.0/+3.5/+8.0,
+  +0.4 +- 1.6; `entfloor` (entropy 0.005 -> 0.001) -15.3/+4.6/+5.9/+7.4, -0.3 +- 2.8; `enthigh` (0.01 constant)
+  -15.0/-0.2/+6.3/+10.0, +2.3 +- 0.9. **The residual blocks fix what made `large` slow**: at i25 `res-large`
+  leads `base` by +15.9 +- 5.4 where plain `large` trailed it (one seed at -395), and leads it at i50 too
+  (+13.5 +- 1.8); by i75 everyone has caught up and nothing is more than ~3 bb/100 ahead at i100. `res-large`
+  costs ~2-3x the time of the base shape. Nothing here is worth a reset on its own; if the policy is ever made
+  larger, make it residual.
+- **P3: plasticity in an inherited lineage, and fine-tuning the #1** (`p3/`, 2026-11-20). The parent is the best
+  version-3 model (`zebele-slaves-9-gen0016-w02-agent-20261116-174906-i0900`, rated 2074 in the ledger), resumed
+  as a fleet worker with `config.toml`'s `[starting-point]` (20,000 hands an iteration, lr 1e-4 annealed), 200
+  iterations (4M hands), 3 seeds; parent and students on the same 300 sessions from 1500. Parent +27.8 bb/100;
+  at i50/i100/i150/i200 `none` 27.7/26.7/26.7/24.8, `soft` shrink and perturb (1e-5 a step) 26.9/25.2/26.0/24.5,
+  `oneshot` (0.9 x weights + 0.1 x fresh, once) 26.7/26.1/25.0/24.5: the two remedies are level with `none` at
+  every reading (-0.3 +- 0.6 and -0.3 +- 0.4 at i200), so **no loss of plasticity shows in 200 iterations**.
+  What does show: **every one of the nine runs ends below the parent**, ~-3 bb/100 against the anchors after
+  4M hands (within +-1.5 of each other). Training the #1 on against the pool (80% from the top 100) does not
+  make it stronger against the anchors; whether it makes it stronger against the pool is not measured.
 - **One gradient-norm clip, the policy's** (`ppo.py`): `policy_max_grad_norm` (the old
   `max_grad_norm`) on the policy's trunk and head, an axis of the sweep starting from
   `config.toml` `[starting-point]`; the critic's has none since 2026-11-16 (see above). A parent
@@ -1299,6 +1358,21 @@ and run at the speed of one), organised into generations.
     by a test that runs the module as a subprocess). Nothing in production passes
     `workers > 1`. The games split **exactly** between shards (`shard_games`),
     never `ceil(games / workers)` per shard, which would silently overplay.
+- **The supervisor writes the machine's memory down** (`rl/sysmon.py`, `--sysmon-seconds` 30,
+  0 = off; a thread started by `main()`): one line every 30 s to `<log-dir>/sysmon.log`
+  (`checkpoints/machines/<host>/logs/loop/sysmon.log`) and, from `run.sh`, a copy on the
+  machine's own disk (`--sysmon-local /var/tmp/pokerlab-sysmon-<host>.log`, which survives a
+  hung NFS mount and a reboot). A line: available/total RAM, swap, dirty pages, load, major
+  page faults a second (thrashing), direct-reclaim stalls, the kernel's `oom_kill` counter,
+  processes in `D` (hung I/O), then every child of the supervisor as a tree (`w01 it 734
+  evaluation: 31 proc, pss 6.2 GB`: the worker, its forked copies, PSS summed so copy-on-write
+  pages count once, and the iteration and stage read off the tail of its log), the
+  supervisor, and the largest processes outside the tree. Below 15% available it writes every
+  5 s. When `oom_kill` moves or a process is in `D`, the matching `dmesg` lines (OOM, "blocked
+  for more than") are copied in. Every line is fsynced. **Why**: the slaves have no swap, and
+  a box that runs out of RAM stops answering for hours before the OOM killer acts (gen 24 of
+  slaves-8: logs cut at 15:30, the supervisor saw the `-9`s at 02:23), leaving worker logs
+  that just stop, with no timestamp. Read the last lines of `sysmon.log` after a freeze.
 - **Stopping, the graceful way**: Ctrl-C (or SIGTERM) finishes the generation in
   flight and then exits, rather than killing workers mid-run and losing their
   archives. Creating a file named `STOP` in `--state-dir`
@@ -1360,6 +1434,19 @@ and run at the speed of one), organised into generations.
   are touched. **Never run the sweep on one machine against another machine's
   `work/` directory from a shell** — this host's `/proc` cannot see that
   machine's workers, so a live one would look abandoned.
+- **Weights from scratch, settings from a parent** (`inherit_weights = false` in `[sweep]`,
+  `--no-inherit-weights`; the fleet's setting since 2026-11-26, the user's choice). Every worker trains
+  from scratch; a parent is still drawn (`inheritance_plan`, the same bands), but only among the final
+  models of runs that also trained from scratch (`train.scratch_run_filter`: no snapshot, no run that
+  resumed; `run_resumed` reads `resumed`, or `parent_label` on older models) of the worker's network,
+  and the worker takes only its settings, perturbed as usual (`launch_worker` passes `--parent-label`,
+  `--parent-checkpoint` and the ledger's `--parent-rating`, no `--resume`, no `--initial-rating`: the
+  learner starts at the baseline). The sweep observation it writes is then `weights: scratch`, and its
+  gain is the settings' step alone, against a parent that also started from nothing. Why: the best
+  from-scratch version-5 run (2064) is close to the #1 (2082), and resuming the #1 does not make it
+  stronger (P3, E10), so inheritance bought little at the top while confounding the sweep. The cost: a
+  lineage's strength is what one run reaches, and a run from scratch is days (see "Early stopping").
+  `--status` shows every worker as `.`. What follows is the `inherit_weights = true` behaviour.
 - **Every worker inherits weights**, always (`inheritance_plan`). Without
   inheritance the loop only ever produces models exactly `--iterations` deep —
   it generates variety, not strength — and a
@@ -1545,7 +1632,12 @@ and run at the speed of one), organised into generations.
       difference. Only a worker that resumed from a named parent with settings on
       record writes one (`--parent-label`, passed by `launch_worker`; a no-parent
       worker has no step to report). **Models published before this existed carry no
-      parent and cannot be backfilled.**
+      parent and cannot be backfilled.** A worker from scratch with its parent's settings
+      writes one too (`--parent-checkpoint`), marked `weights: scratch`; the rest are
+      `inherited` (a record without the field included), and the supervisor reads only the
+      kind it is making (`read_observations(weights=)`, the window counted among them), so with
+      `inherit_weights` off the optimizer is uniform again until `sweep_warmup` children from
+      scratch have finished.
     - **Gain is `child rating - parent rating`**, the child as published (earned against
       the pinned anchors) and the parent as the ledger held it when the child started, frozen in the file, so a pruned parent takes no evidence
       with it. The parents come from the top of the ranking, so their ratings are
@@ -2752,7 +2844,7 @@ overfits the self-play data: the training loss keeps falling), HandHQ by site 1.
 0.39-0.56 / 0.40-0.60 (still rising slowly). **The candidate is the 100k copy** (`A-long/belief-0100000.pt`),
 above v3 everywhere; not exported: replacing the file again resets the version-5 lineages.
 
-## Belief architecture, size and data (`checkpoints/studies/belief/arch/`, 2026-11-19, running)
+## Belief architecture, size and data (`checkpoints/studies/belief/arch/`, 2026-11-19/20)
 
 `belief_unified.py` takes `--hand-encoder gru|transformer` (what reads a hand's tokens, the current hand
 and each past hand of the memory; `belief_model.TokenTransformer`, 2 layers, 4 heads), `--memory
@@ -2773,6 +2865,53 @@ anchors (the human clones among them), so part of that is a newer field rather t
 own data-v2 test at 1.30 and the new one at 1.08. On data-v2's test `base` is ~1.35 (inferred from its mixed test,
 1.25 over both): more hands help a little even on the old field. Old-data arms are compared with `base-v2`, the rest
 with `base`.
+
+**Architectures** (one seed, 100,000 steps, against `base`; bits on the acted opponents: self-play test, HandHQ mean
+over the six sites, ACPC mean over the eight years, Pluribus): `base` 1.254 / 1.412 / 0.511 / 1.356; `att-mem` (attention
+over the past hands) 1.236 / 1.409 / 0.518 / 1.338; `mixture` (4 dot products) 1.258 / 1.418 / 0.525 / 1.340; `mlp` head
+1.260 / 1.418 / 0.523 / 1.351. Every difference is under 0.02 bits (ACPC +0.01-0.015 for the two heads, attention memory
+-0.02 on self-play): the GRUs and the dot product are not what limits the network. None is worth leaving the
+production shape for, which is the only one `rl/belief.py` reads.
+
+**Transformer over the hand, and size** (same reading): `tf-hand` 1.249 / 1.409 / 0.513 / 1.396 (level, 0.89M parameters
+against `base`'s 0.49M); `small` (64/128/32/64, 0.15M) 1.196 / 1.386 / 0.449 / 1.213, below everywhere; **`large`
+(256/512/128/256, 1.8M) 1.282 / 1.431 / 0.567 / 1.381, above everywhere** (+0.03 self-play, +0.02 HandHQ, +0.06 ACPC)
+and still rising slowly at 100k (+0.003-0.004 over the last 25k). **Size is the one lever that moves it; the
+architecture does not.** Wall time on the GPU 2.7 h (`base`) / 4.0 h (`large`). Not exported: `large` keeps the
+production shape (GRU, GRU, dot), so `belief_export.py` takes it, but it costs more per decision at the table (the
+GRU and the context MLP of ~0.8 ms a decision, measured at `base`'s size) and replacing the file resets the version-5
+lineages: decide with the user. **Its cost in training, measured** (2026-11-20; three isolated `poker-train` runs side by
+side, the fleet's settings, 3,000 hands an iteration, one core each, CPU seconds of iterations 2-4): feature version 3
+45 s an iteration, version 5 with the production-size belief 89 s, with `large` 112 s. The belief is ~49% of an
+iteration at the production size and ~60% with `large`, which makes an iteration ~25% longer than today's version 5.
+
+## A belief for the store of today (`checkpoints/studies/belief/improve/`, 2026-11-25/26; in production as v4)
+
+`data-v4`: 24,000 sessions as `data-v3` (seed 3000000) played by the store of 2026-11-25 (868 models, 46% of
+them version 5) and the anchors. Two networks on data-v3 + data-v4 + the real hands (the A-all mix), 150,000
+steps of a full schedule: `base` (the production shape) and `large` (256/512/128/256). Both are flat from
+100k to 150k steps (self-play 1.10 -> 1.11 bits, 1.13 -> 1.13): more steps on these data buy nothing. Every
+candidate read on data-v4's held-out sessions (`--evaluate-run`) and the real hands, bits on the acted
+opponents, and the variance of my equity against the true hand explained by the range's mean
+(`belief_width.py --held-out`, acted opponents; my hand alone 0.332, the true hand 0.984):
+
+| network | self-play v4 | HandHQ | ACPC | Pluribus | equity explained |
+|---|---|---|---|---|---|
+| v3 in production until now (A-all 10k) | 0.71 | 1.35 | 0.38 | 1.29 | 0.451 |
+| A-long 100k | 0.66 | 1.40 | 0.50 | 1.39 | 0.461 |
+| arch/base | 0.93 | 1.41 | 0.51 | 1.36 | 0.484 |
+| arch/large | 0.94 | 1.43 | 0.57 | 1.38 | 0.491 |
+| **improve/base -> `belief-memory-v4.pt`** | **1.01** | 1.42 | 0.54 | 1.32 | **0.505** |
+| improve/large | 1.03 | 1.44 | 0.58 | 1.39 | 0.512 |
+
+**A belief network ages as the store moves**: v3 read its own field (data-v2) at 1.21 bits and reads the
+store of nine days later at 0.71. The new `base` gives the range ~45% more of the equity over my hand alone
+(+0.173 against +0.119); `large` adds little more (+0.02 bits, +0.007) for ~25% longer iterations, so v4 is
+`base` (the production shape, no cost at the table). The width (the 33rd number) still adds nothing with any
+of the six (`media+ampiezza - media` ~0). v4 is a reset for the version-5 lineages: no model of the store
+carries it, so every version-5 worker starts from scratch until one is published. Retraining it as the store
+drifts would be a reset each time unless a parent could take a new belief (its output means the same, the
+mean of `phi` over a range: only how accurate it is changes); not built, not measured.
 
 ## Player embedder (`studies/player_embedding/`) -- a study, nothing in `src/` uses it
 

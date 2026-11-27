@@ -587,3 +587,54 @@ def test_the_critic_sees_the_whole_board_only_with_the_runout_switched_on(runout
         assert set(boards) == {5}
     else:
         assert 0 in boards and set(boards) <= {0, 3, 4, 5}
+
+
+# ---- the danger-board curriculum (`danger_boards`) ----------------------------------------
+
+
+def test_a_danger_board_has_exactly_four_cards_of_one_suit_and_the_hand_deals_it():
+    from collections import Counter
+
+    from pokerlab.rl.rollout import danger_board
+
+    rng = random.Random(3)
+    for num_players in (2, 6, 9):
+        for _ in range(50):
+            board = list(danger_board(rng, num_players).values())
+            assert len(set(board)) == 5
+            assert sorted(Counter(card.suit for card in board).values()) == [1, 4]
+    bank = TableBank(fixed_mix(3), random.Random(1))
+    for proxy in bank.seats(3):
+        proxy.inner = make_always_call_bot(proxy.player_id)
+    placements = danger_board(random.Random(5), 3)
+    bank.arrange_next(placements)
+    bank.play_hand(3)
+    assert bank.last_hand.community_cards == [placements[i] for i in sorted(placements)]
+    # One hand only: the next one is shuffled as usual.
+    bank.play_hand(3)
+    assert bank.last_hand.community_cards != [placements[i] for i in sorted(placements)]
+
+
+def test_a_rigged_hand_trains_only_its_river_decisions():
+    from pokerlab.rl.value_diagnostics import street_label
+
+    collector = make_collector(danger_boards=1.0)
+    trajectories = collector.collect(40)
+    assert collector.danger_hands == 40
+    assert trajectories
+    assert {street_label(d.features) for t in trajectories for d in t.decisions} == {"river"}
+    for trajectory in trajectories:
+        assert trajectory.decisions[-1].reward == pytest.approx(trajectory.reward)
+
+
+def test_without_the_curriculum_the_collector_deals_what_it_always_dealt():
+    def played(**kwargs):
+        return [(d.action_index, t.reward) for t in make_collector(allin_runouts=0, **kwargs).collect(30)
+                for d in t.decisions]
+
+    assert played() == played(danger_boards=0.0)
+
+
+def test_the_curriculum_share_is_a_probability():
+    with pytest.raises(ValueError):
+        make_collector(danger_boards=1.5)

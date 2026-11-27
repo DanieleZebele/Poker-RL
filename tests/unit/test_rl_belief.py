@@ -285,3 +285,59 @@ def test_a_parent_must_read_the_same_version_and_the_same_belief_network(tmp_pat
     assert parent_shape_mismatch(path, shape, model.equity, 5, model.belief) is None
     assert parent_shape_mismatch(path, shape, model.equity, 5, {**model.belief, "fingerprint": "x"})["belief"]
     assert parent_shape_mismatch(path, shape, model.equity, 3, None)["feature_version"] == 5
+
+
+# ---- one cache of the combos' features per process (`belief.shared_board_cache`) ----------
+
+
+def test_every_reader_on_the_same_weights_shares_one_cache_of_the_combos_features():
+    import copy
+
+    torch.manual_seed(11)
+    model = tiny_belief_model(hidden=16, num_layers=1)
+    twin = copy.deepcopy(model)
+    with torch.no_grad():
+        for parameter in twin.trunk.parameters():  # another policy, the same belief and encoder
+            parameter.add_(1.0)
+    other = tiny_belief_model(hidden=16, num_layers=1)  # other random weights everywhere
+    first = model.belief_reader()
+    assert model.belief_reader()._boards is first._boards
+    assert make_policy_fn(model).beliefs._boards is first._boards
+    assert twin.belief_reader()._boards is first._boards
+    assert other.belief_reader()._boards is not first._boards
+
+
+def test_a_shared_cache_gives_the_beliefs_a_private_one_gives():
+    from dataclasses import replace
+
+    torch.manual_seed(12)
+    model = tiny_belief_model(hidden=16, num_layers=1)
+    kept: list = []
+    _play(model, hands=20, size=5, keep=kept)  # fills the shared cache through the table's policy
+    shared = model.belief_reader()
+    assert shared._boards
+    private = model.belief_reader()
+    private._boards = {}
+    compared = 0
+    for observation, big_blind, _seen in kept:
+        # Without the table's memory: a view of an earlier hand cannot be asked again.
+        bare = replace(observation, seat_memory=None)
+        from_shared, from_private = shared(bare, big_blind), private(bare, big_blind)
+        assert set(from_shared) == set(from_private)
+        for seat, vector in from_shared.items():
+            assert vector == pytest.approx(from_private[seat], abs=1e-6)
+        compared += bool(from_shared)
+    assert compared
+
+
+def test_the_shared_cache_holds_at_most_its_size_however_many_readers_fill_it():
+    from pokerlab.rl.belief import BOARD_CACHE_SIZE
+
+    torch.manual_seed(13)
+    model = tiny_belief_model(hidden=16, num_layers=1)
+    readers = [model.belief_reader() for _ in range(4)]
+    rng = random.Random(0)
+    with torch.inference_mode():
+        for index in range(3 * BOARD_CACHE_SIZE):
+            readers[index % 4]._combos(tuple(sorted(rng.sample(range(52), 3))))
+    assert len(readers[0]._boards) == BOARD_CACHE_SIZE

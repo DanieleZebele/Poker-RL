@@ -55,9 +55,36 @@ from pokerlab.rl.features import BELIEF_LATENT
 MASK_FILL = -1e9
 CONFIG_KEYS = ("hidden", "gru", "rank", "state", "embed")
 LOG_COMBOS = math.log(NUM_COMBOS)
-# How many boards a reader remembers the combos' features for (each ~0.5 MB): a hand's board is
-# asked about at every decision and for every opponent on its street.
+# How many boards the combos' features are remembered for (each ~0.5 MB at the production shape): a
+# hand's board is asked about at every decision and for every opponent on its street.
 BOARD_CACHE_SIZE = 64
+
+# One such cache per process for each set of weights the features are a function of (the equity
+# encoder and the belief network's combo half: `combo_weights_fingerprint`), shared by every reader
+# built on them -- which is every model of one belief file, the learner's policy at every seat
+# included. A cache per reader was ~31 MB of tensors (~51 MB resident) once full, and a forked
+# copy playing a rated pass fills one for every model it seats: a 9-handed session of 1,000 hands
+# grew a process by ~400 MB, and 30 copies of each of two workers in validation are what froze
+# slaves-8 on 2026-11-27. The numbers are the same whichever reader computed them.
+_BOARD_CACHES: dict[tuple[str, str], dict[tuple[int, ...], tuple[Tensor, Tensor]]] = {}
+
+
+def combo_weights_fingerprint(belief: BeliefNet, encoder: EquityEncoder) -> str:
+    """A digest of everything the combos' features depend on besides the board: the encoder and
+    the belief network's `class_embedding` and `psi`. Two readers with the same one compute the
+    same numbers for every board, so they may share a cache (`shared_board_cache`)."""
+    digest = hashlib.sha1()
+    for prefix, module in (("encoder", encoder), ("class", belief.class_embedding), ("psi", belief.psi)):
+        for name, tensor in module.state_dict().items():
+            digest.update(f"{prefix}.{name}:{tuple(tensor.shape)}:{tensor.dtype};".encode())
+            digest.update(tensor.detach().to("cpu").contiguous().numpy().tobytes())
+    digest.update(f"rank:{belief.rank}".encode())
+    return digest.hexdigest()
+
+
+def shared_board_cache(belief: BeliefNet, encoder: EquityEncoder, device: torch.device) -> dict:
+    """This process's cache of the combos' features for these weights on this device."""
+    return _BOARD_CACHES.setdefault((combo_weights_fingerprint(belief, encoder), str(device)), {})
 
 
 def _block(inputs: int, width: int) -> list[nn.Module]:
@@ -187,11 +214,14 @@ class BeliefReader:
 
     The memory states are brought up to date through the observation's `MemoryView` (none: every
     player reads as never seen). The combos' features depend only on the board and are remembered
-    for `BOARD_CACHE_SIZE` boards."""
+    for `BOARD_CACHE_SIZE` boards, in a cache every reader on the same weights shares
+    (`shared_board_cache`)."""
 
     def __init__(self, model: BeliefModel, encoder: EquityEncoder, key: str, device: str | torch.device = "cpu") -> None:
         self.model, self.encoder, self.key, self.device = model, encoder, key, torch.device(device)
-        self._boards: dict[tuple[int, ...], tuple[Tensor, Tensor]] = {}
+        self._boards: dict[tuple[int, ...], tuple[Tensor, Tensor]] = shared_board_cache(
+            model.belief, encoder, self.device
+        )
         self._combo_planes = torch.zeros(NUM_COMBOS, 52, device=self.device)
         cards = torch.tensor(COMBO_CARDS, device=self.device)
         self._combo_planes[torch.arange(NUM_COMBOS), cards[:, 0]] = 1.0
@@ -212,13 +242,16 @@ class BeliefReader:
     def _combos(self, board: tuple[int, ...]) -> tuple[Tensor, Tensor]:
         found = self._boards.get(board)
         if found is None:
-            if len(self._boards) >= BOARD_CACHE_SIZE:
-                self._boards.pop(next(iter(self._boards)))
             planes = card_planes(torch.tensor([list(board) or [-1]], device=self.device))
             phi = self.encoder(self._combo_planes, planes.expand(NUM_COMBOS, -1))
             # transposed and scaled once, for `queries @ scores`
             scores = (self.model.belief.combo_features(phi).T / math.sqrt(self.model.belief.rank)).contiguous()
             found = (phi, scores)
+            if len(self._boards) >= BOARD_CACHE_SIZE:
+                try:
+                    self._boards.pop(next(iter(self._boards)))
+                except (RuntimeError, KeyError, StopIteration):
+                    pass  # another thread changed the shared cache in between: a bound, not exact
             self._boards[board] = found
         return found
 

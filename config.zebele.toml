@@ -5,21 +5,14 @@
 
 # Other things that usually differ per host (uncomment to use):
 # [fleet]
-collect_workers = 40     # forked copies of each worker that play its hands
-session_workers = 40     # the same for the rated passes
+collect_workers = 30     # forked copies of each worker that play its hands
+session_workers = 30     # the same for the rated passes
 worker_ceiling = 5
-
-[network]
-# Same values as config.toml today, so this file changes nothing yet. Change them here to
-# give only this machine another network: its workers start from scratch until the store
-# holds a model of that shape.
-hidden = 512
-num_layers = 3
-head_hidden = 256
-head_layers = 1
 
 
 # equity_model = "equity_evaluator/distill-lat32_h256_h1.pt"  
 # equity_model = "equity_evaluator/attn-l-lat512_h512_b4_l4_h8.pt"
 
-pool_models = 100
+pool_models = 50
+
+hands = 40000

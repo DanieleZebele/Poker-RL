@@ -484,12 +484,13 @@ def launch_args(tmp_path, **overrides):
         "opponent_probability": 0.5,
         "elo_fill_in": False, "fill_deadline_minutes": 150.0,
         "fill_sessions": 10,
+        "inherit_weights": True, "early_stop_patience": 0, "early_stop_min_iterations": 0,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
 
 
-def capture_launch(tmp_path, monkeypatch, *, inherit_from=None, hp=None):
+def capture_launch(tmp_path, monkeypatch, *, inherit_from=None, hp=None, **overrides):
     captured = {}
 
     class FakePopen:
@@ -499,7 +500,8 @@ def capture_launch(tmp_path, monkeypatch, *, inherit_from=None, hp=None):
     monkeypatch.setattr(loop_module.subprocess, "Popen", FakePopen)
     worker_dir = tmp_path / "work" / "gen0007-w02"
     launch_worker(
-        launch_args(tmp_path), 2, 7, worker_dir, tmp_path / "logs" / "w.log", inherit_from, hp
+        launch_args(tmp_path, **overrides), 2, 7, worker_dir, tmp_path / "logs" / "w.log",
+        inherit_from, hp,
     )
     return captured["command"], worker_dir
 
@@ -619,6 +621,49 @@ def test_a_worker_without_a_parent_starts_fresh(tmp_path, monkeypatch):
     command, _ = capture_launch(tmp_path, monkeypatch)
     assert "--resume" not in command
     assert "--parent-label" not in command
+
+
+def test_every_worker_is_told_when_to_stop_early(tmp_path, monkeypatch):
+    command, _ = capture_launch(
+        tmp_path, monkeypatch, early_stop_patience=5, early_stop_min_iterations=800
+    )
+    assert command[command.index("--early-stop-patience") + 1] == "5"
+    assert command[command.index("--early-stop-min-iterations") + 1] == "800"
+
+
+def test_without_weight_inheritance_a_worker_trains_from_scratch_with_its_parents_settings(
+    tmp_path, monkeypatch
+):
+    """The parent's file is neither copied nor resumed; the worker is told which model its
+    settings came from, where to read them and the parent's rating in the ledger now, so the
+    finished run can report the step's gain against a parent that also started from nothing."""
+    parent = tmp_path / "models" / "m-gen0003-w01-agent-20260101-000000.pt"
+    parent.parent.mkdir()
+    parent.write_bytes(b"w")
+    write_member(tmp_path / "global", PoolMember(label=parent.stem, ref=str(parent), rating=1810.0, games=900))
+    inherited = loop_module.perturb_hyperparameters(a_parent(), random.Random(1))
+
+    command, worker_dir = capture_launch(
+        tmp_path, monkeypatch, inherit_from=parent, hp=inherited, inherit_weights=False
+    )
+
+    assert "--resume" not in command and "--initial-rating" not in command
+    assert not (worker_dir.parent / "agent-gen0007-w02.pt").exists()
+    assert command[command.index("--parent-label") + 1] == parent.stem
+    assert command[command.index("--parent-checkpoint") + 1] == str(parent)
+    assert float(command[command.index("--parent-rating") + 1]) == 1810.0
+
+
+def test_without_weight_inheritance_a_worker_on_the_fleets_settings_names_no_parent(
+    tmp_path, monkeypatch
+):
+    parent = tmp_path / "models" / "m-gen0003-w01-agent-20260101-000000.pt"
+    parent.parent.mkdir()
+    parent.write_bytes(b"w")
+
+    command, _ = capture_launch(tmp_path, monkeypatch, inherit_from=parent, inherit_weights=False)
+
+    assert "--resume" not in command and "--parent-label" not in command
 
 
 def test_a_parent_that_vanished_leaves_the_worker_fresh(tmp_path, monkeypatch):
@@ -2377,6 +2422,29 @@ def test_parents_are_taken_only_from_files_the_worker_can_resume_from(tmp_path):
     )
 
     assert set(plan) == usable
+
+
+def test_without_weight_inheritance_a_parent_is_the_final_model_of_a_run_from_scratch(tmp_path):
+    """A snapshot's rating is that of a run cut short, and a fine-tuned model's that of its
+    lineage: neither is what a run from scratch with those settings reaches."""
+    torch = pytest.importorskip("torch")
+    from pokerlab.rl.train import scratch_run_filter
+
+    metadata = {
+        "final": {"resumed": False, "parent_label": "p"},
+        "snapshot": {"resumed": False, "parent_label": "", "snapshot_iteration": 500},
+        "resumed": {"resumed": True, "parent_label": "p"},
+        "old-resumed": {"parent_label": "p"},  # before `resumed` was recorded
+        "old-fresh": {"parent_label": ""},
+    }
+    for name, meta in metadata.items():
+        torch.save({"metadata": meta}, tmp_path / f"{name}.pt")
+    (tmp_path / "broken.pt").write_bytes(b"not a checkpoint")
+    accepts = scratch_run_filter()
+
+    assert {name for name in [*metadata, "broken"] if accepts(tmp_path / f"{name}.pt")} == {
+        "final", "old-fresh",
+    }
 
 
 def test_a_worker_has_no_parent_when_no_file_has_its_network(tmp_path):

@@ -70,6 +70,8 @@ LOCAL_ONLY = frozenset(
         "resume",
         "hp_arm",
         "parent_label",
+        "parent_rating",
+        "parent_checkpoint",
         "initial_rating",
         "archive_prefix",
         "fill_stop_file",

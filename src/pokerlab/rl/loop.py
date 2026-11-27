@@ -128,7 +128,7 @@ from pokerlab.rl.styles import (
     style_arguments,
     style_config_from_args,
 )
-from pokerlab.rl.sweep_log import read_observations
+from pokerlab.rl.sweep_log import WEIGHTS_INHERITED, WEIGHTS_SCRATCH, read_observations
 from pokerlab.rl.sweep_optimizer import (
     DEFAULT_EXPLORE,
     DEFAULT_MIN_GAIN,
@@ -138,6 +138,7 @@ from pokerlab.rl.sweep_optimizer import (
     build_policy,
     report_lines,
 )
+from pokerlab.rl.sysmon import DEFAULT_SYSMON_SECONDS, start_system_monitor
 from pokerlab.rl.table_mix import add_table_arguments, table_arguments, table_mix_from_args
 from pokerlab.rl.train import (
     DEFAULT_ENTROPY_ANNEAL_FINAL,
@@ -154,6 +155,7 @@ from pokerlab.rl.train import (
     network_shape,
     recorded_axes,
     same_network_filter,
+    scratch_run_filter,
 )
 from pokerlab.rl.training_pool import (
     DEFAULT_TOP_N,
@@ -968,6 +970,8 @@ def launch_worker(
         "--benchmark-sessions", str(args.benchmark_sessions),
         "--snapshot-every", str(args.snapshot_every),
         "--snapshot-benchmark-sessions", str(args.snapshot_benchmark_sessions),
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--early-stop-min-iterations", str(args.early_stop_min_iterations),
         "--benchmark-resident", str(args.benchmark_resident),
         "--benchmark-rotate-every", str(args.benchmark_rotate_every),
         "--k-schedule", args.k_schedule,
@@ -1005,7 +1009,19 @@ def launch_worker(
         ]
     else:
         command.append("--no-global-elo")
-    if inheriting:
+    if inheriting and not args.inherit_weights:
+        # The parent's settings only: the worker trains from scratch, and says which model
+        # its settings came from and at what rating, so the finished run can report the
+        # step's gain against a parent that also started from nothing.
+        parent_member = read_member(args.global_dir, inherit_from.stem)
+        if hp.arm == HP_ARM_INHERITED:
+            command += [
+                "--parent-label", inherit_from.stem,
+                "--parent-checkpoint", str(inherit_from),
+            ]
+            if parent_member is not None and math.isfinite(parent_member.rating):
+                command += ["--parent-rating", repr(parent_member.rating)]
+    elif inheriting:
         # `--resume` reads --checkpoint, so the parent is copied into place
         # first. Only the weights carry over: archives hold no optimizer state,
         # so Adam restarts cold, which costs a short transient and is much
@@ -1265,6 +1281,23 @@ def print_status(args: argparse.Namespace) -> None:
     # printed into the supervisor log as each generation ends.
 
 
+def parent_filter(args: argparse.Namespace) -> Callable[[Path], bool]:
+    """Which models can be a worker's parent this generation: models of the worker's own
+    network (`same_network_filter`) and, with `inherit_weights` off, only the final models of
+    runs that trained from scratch too (`scratch_run_filter`): a child that starts from nothing
+    is compared with a parent that did, never with a fine-tuned model or a snapshot cut short."""
+    same_network = same_network_filter(
+        network_shape(args),
+        encoder_config(load_equity_checkpoint(args.equity_model)),
+        args.feature_version,
+        file_fingerprint(args.belief_model) if args.feature_version == 5 else None,
+    )
+    if args.inherit_weights:
+        return same_network
+    from_scratch = scratch_run_filter()
+    return lambda path: same_network(path) and from_scratch(path)
+
+
 def build_sweep_policy(args: argparse.Namespace, global_dir: Path) -> SweepPolicy | None:
     """The optimizer's policy for this generation, or None when it must not steer.
 
@@ -1278,7 +1311,11 @@ def build_sweep_policy(args: argparse.Namespace, global_dir: Path) -> SweepPolic
     """
     try:
         policy = build_policy(
-            read_observations(global_dir, args.sweep_window),
+            read_observations(
+                global_dir,
+                args.sweep_window,
+                weights=WEIGHTS_INHERITED if args.inherit_weights else WEIGHTS_SCRATCH,
+            ),
             HP_AXES,
             _HP_COMPLEMENT_AXES,
             args.hp_multipliers,
@@ -1403,12 +1440,7 @@ def run_loop(
             rng=plan_rng,
             tiers=parse_parent_tiers(args.parent_tiers),
             benchmark_dir=Path(args.benchmark_dir),
-            accept_path=same_network_filter(
-                network_shape(args),
-                encoder_config(load_equity_checkpoint(args.equity_model)),
-                args.feature_version,
-                file_fingerprint(args.belief_model) if args.feature_version == 5 else None,
-            ),
+            accept_path=parent_filter(args),
         )
         if None in plan:
             print(
@@ -1454,10 +1486,15 @@ def run_loop(
                 )
             )
         inheriting = sum(1 for parent in plan if parent is not None)
-        print(f"  {inheriting}/{args.workers} ereditano i pesi, "
-              f"{args.workers - inheriting} partono da zero; "
-              f"ognuno pesca il proprio pool da {len(available_labels(models_dir))} modelli",
-              flush=True)
+        if args.inherit_weights:
+            print(f"  {inheriting}/{args.workers} ereditano i pesi, "
+                  f"{args.workers - inheriting} partono da zero; "
+                  f"ognuno pesca il proprio pool da {len(available_labels(models_dir))} modelli",
+                  flush=True)
+        else:
+            print(f"  pesi da zero per tutti ({inheriting}/{args.workers} con un genitore per gli "
+                  f"iperparametri); ognuno pesca il proprio pool da "
+                  f"{len(available_labels(models_dir))} modelli", flush=True)
         arms = [hp.arm for hp in hp_plan]
         spread = (
             f"lr {min(hp.lr for hp in hp_plan):g}-{max(hp.lr for hp in hp_plan):g}, "
@@ -1541,6 +1578,17 @@ def build_parser() -> argparse.ArgumentParser:
              "still gets fewer, held by its cores (all but two) and free memory",
     )
     parser.add_argument(
+        "--sysmon-seconds", type=float, default=DEFAULT_SYSMON_SECONDS,
+        help="every so many seconds the supervisor appends the machine's memory, "
+        "load, page faults, OOM kills and each worker's memory (its whole tree, "
+        "PSS) to <log-dir>/sysmon.log; more often when memory runs low. 0 = off",
+    )
+    parser.add_argument(
+        "--sysmon-local", type=Path, default=None,
+        help="also write those lines here, on the machine's own disk, so they "
+        "survive a hung shared mount (run.sh: /var/tmp)",
+    )
+    parser.add_argument(
         "--generations", type=int, default=0, help="0 runs until stopped (Ctrl-C or a STOP file)"
     )
     parser.add_argument("--iterations", type=int, default=1000, help="iterations per worker run")
@@ -1564,6 +1612,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="a worker does not start from its parent's settings: it perturbs the "
         "values of config.toml (or the flags) instead, as one with no parent does. "
         "The weights are still inherited",
+    )
+    parser.add_argument(
+        "--inherit-weights", dest="inherit_weights", action="store_true", default=True,
+        help="a worker resumes its parent's weights; on by default",
+    )
+    parser.add_argument(
+        "--no-inherit-weights", dest="inherit_weights", action="store_false",
+        help="every worker trains from scratch. A parent is still drawn, among the final "
+        "models of runs that also trained from scratch, for its settings (unless "
+        "--no-inherit-hyperparameters), so the sweep log's gain is the settings' step alone",
     )
     parser.add_argument(
         "--sweep-optimizer", dest="sweep_optimizer", action="store_true", default=True,
@@ -1836,6 +1894,16 @@ def build_parser() -> argparse.ArgumentParser:
         "its published rating; forwarded to every worker",
     )
     parser.add_argument(
+        "--early-stop-patience", type=int, default=0,
+        help="a worker stops training when this many snapshots in a row have not beaten its "
+        "best bb/100 against the anchors (0: never); forwarded to every worker",
+    )
+    parser.add_argument(
+        "--early-stop-min-iterations", type=int, default=0,
+        help="no worker stops early before this iteration, nor before its oracle ends; "
+        "forwarded to every worker",
+    )
+    parser.add_argument(
         "--benchmark-sessions", type=int, default=DEFAULT_BENCHMARK_SESSIONS,
         help="rated sessions of 1000 hands each worker's published model plays "
         "against opponents drawn at random from the frozen set, before the "
@@ -1951,6 +2019,11 @@ def main() -> None:
         except KeyboardInterrupt:
             return
         return
+    # A thread for the life of the supervisor: its lines are what is left when a
+    # machine stops answering (see `rl/sysmon.py`).
+    start_system_monitor(
+        Path(args.log_dir), args.sysmon_seconds, local_path=args.sysmon_local
+    )
     run_loop(args, reload=lambda: load_args(argv))
 
 

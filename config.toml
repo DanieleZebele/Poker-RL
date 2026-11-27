@@ -1,10 +1,10 @@
 
 [fleet]
-worker_ceiling = 3
+worker_ceiling = 5
 device = "cpu"      # "auto": the GPU if torch sees one, else "cpu"; or "cpu" / "cuda" to force it
 update_device = "auto"   # where the PPO update and the critic run: "same" as device; "auto" = the GPU if the machine has one, else as device; or "cpu" / "cuda". The hands are always played on device
 collect_workers = 30  # forked copies of each worker that play its iteration's hands at the same time (~120 MB each while they run); 1 = none. cpu only
-session_workers = 30   # the same for the sessions of a rated pass: the validation, the pass against the anchors, the Elo passes. cpu only
+session_workers = 15   # the same for the sessions of a rated pass: the validation, the pass against the anchors, the Elo passes. cpu only
 
 [elo]
 k_schedule = "0:16, 20:11, 45:7.4, 80:5, 140:3.4, 225:2.3, 325:1.6, 500:1.05, 750:0.72, 1200:0.49, 1700:0.33, 2500:0.22, 3750:0.15, 5500:0.1, 8500:0.07, 12000:0.047, 18000:0.032, 27500:0.022, 40000:0.015, 60000:0.01"
@@ -18,7 +18,9 @@ sb = 50
 bb = 100
 
 [training]
-iterations = 1000
+iterations = 3000       # the most a run trains; early_stop_patience ends most of them sooner
+early_stop_patience = 5          # stop a run after this many snapshots in a row (snapshot_every) without a new best bb/100 against the anchors; the model then is the final one (0: never)
+early_stop_min_iterations = 800  # never stop early before this iteration (nor before the oracle ends)
 table_hands = 100       # hands a training table keeps the same players: the opponent statistics fill in over them
 concurrent_tables = 8   # tables played in turn, so a batch is not the same few opponents
 allin_runouts = 20      # a hand all-in before the river trains on its expected result over this many boards (0: the real chips)
@@ -69,8 +71,9 @@ equity_model = "equity_evaluator/distill-lat32_h256_h1.pt"   # required: an equi
 feature_version = 5  # the encoding new networks read: 3, or 5 (a belief about every opponent's cards in place of the
                      # opponent statistics; needs belief_model). A change is a reset for the lineages: a parent of
                      # another version is not one, so the workers start from scratch until the store holds models of it.
-belief_model = "belief_evaluator/belief-memory-v3.pt"   # the belief network (studies/belief) copied into every network of
-                     # version 5; trained on equity_model. Read only at version 5.
+belief_model = "belief_evaluator/belief-memory-v4.pt"   # the belief network (studies/belief) copied into every network of
+                     # version 5; trained on equity_model. Read only at version 5. A different file is a reset for the
+                     # version-5 lineages (a parent must carry the same belief): v4 since 2026-11-26 (v3 before).
 
 raise_sizing = "bin"  # how the models size a raise when they play (rated sessions, the pool's opponents, the GUI):
                      # bin, the drawn bin's level; weighted, every open raise bin's level weighted by its probability
@@ -110,6 +113,7 @@ belief_oracle = 0.5           # feature version 5: the share of the opponents' t
 belief_oracle_iterations = 500  # the iterations over which belief_oracle falls linearly to 0 (0: held all run)
 
 [sweep]
+inherit_weights = false           # false: every worker trains from scratch, taking only its parent's settings (the parent being the final model of a run from scratch too), so the sweep's gain is the settings' step alone. true: a worker resumes its parent's weights
 inherit_hyperparameters = true    # true: a worker perturbs its parent's settings (the sweep). false: every worker uses exactly [starting-point], no perturbation, no optimizer
 hp_multipliers = [0.8, 1.0, 1.3]
 sweep_optimizer = true    # true: steer the multipliers by Elo gained per unit of CPU (uniform until warmed up). false: uniform draw, the estimate is still logged
@@ -157,7 +161,7 @@ benchmark_margin = 30.0
 arena_min_sessions = 10000      # never declare convergence before this many rated sessions
 arena_max_sessions = 1000000     # safety cap, not a failure
 arena_tolerance = 1.0           # rating points of net drift over the window
-arena_window = 10000             # sessions the drift is measured across
+arena_window = 30000             # sessions the drift is measured across
 arena_checkpoint_sessions = 200  # sessions between two writes of the ratings (and convergence tests)
 
 

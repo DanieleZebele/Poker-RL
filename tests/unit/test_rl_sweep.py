@@ -18,6 +18,8 @@ from pokerlab.rl.loop import (
 )
 from pokerlab.rl.sweep_log import (
     SWEEP_DIRNAME,
+    WEIGHTS_INHERITED,
+    WEIGHTS_SCRATCH,
     SweepObservation,
     read_observations,
     write_observation,
@@ -113,6 +115,49 @@ def test_unreadable_files_are_skipped_not_raised(tmp_path):
     )
     (directory / ".half.json.partial").write_text("{", encoding="utf-8")
     assert [o.label for o in read_observations(tmp_path)] == ["good"]
+
+
+def test_a_record_written_before_the_weights_field_is_a_child_that_inherited(tmp_path):
+    path = write_observation(tmp_path, observation("old"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    del record["weights"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    [read] = read_observations(tmp_path)
+    assert read.weights == WEIGHTS_INHERITED
+
+
+def test_the_window_counts_only_the_children_of_the_kind_asked_for(tmp_path):
+    """The optimizer reads the kind of child the fleet is making now: a fine-tune's gain and
+    a whole run's are different things, and a window filled by the old kind must not starve
+    the new one."""
+    import os
+
+    kinds = [WEIGHTS_SCRATCH, WEIGHTS_INHERITED, WEIGHTS_SCRATCH, WEIGHTS_INHERITED, WEIGHTS_INHERITED]
+    for index, kind in enumerate(kinds):
+        path = write_observation(tmp_path, observation(f"o{index}", weights=kind))
+        os.utime(path, (1000 + index, 1000 + index))
+
+    assert [o.label for o in read_observations(tmp_path, limit=2, weights=WEIGHTS_SCRATCH)] == [
+        "o0", "o2",
+    ]
+    assert [o.label for o in read_observations(tmp_path, limit=1, weights=WEIGHTS_SCRATCH)] == ["o2"]
+    assert [o.label for o in read_observations(tmp_path, weights=WEIGHTS_INHERITED)] == [
+        "o1", "o3", "o4",
+    ]
+    assert len(read_observations(tmp_path)) == 5
+
+
+def test_the_supervisor_reads_the_children_of_the_kind_it_makes(tmp_path, monkeypatch):
+    asked = []
+
+    def record(*_args, **kwargs):
+        asked.append(kwargs.get("weights"))
+        return []
+
+    monkeypatch.setattr("pokerlab.rl.loop.read_observations", record)
+    build_sweep_policy(sweep_args(tmp_path, inherit_weights=False), tmp_path)
+    build_sweep_policy(sweep_args(tmp_path), tmp_path)
+    assert asked == [WEIGHTS_SCRATCH, WEIGHTS_INHERITED]
 
 
 def test_no_directory_means_no_observations(tmp_path):
@@ -289,6 +334,7 @@ def sweep_args(tmp_path, **overrides) -> Namespace:
     values = {
         "sweep_optimizer": True, "sweep_explore": 0.35, "sweep_warmup": 150,
         "sweep_window": 1500, "sweep_min_gain": 1.0, "hp_multipliers": list(HP_MULTIPLIERS),
+        "inherit_weights": True,
     }
     values.update(overrides)
     return Namespace(**values)
@@ -383,10 +429,36 @@ def test_a_resumed_worker_leaves_one_observation_with_both_halves_of_its_step(tm
     assert "+24 Elo" in capsys.readouterr().out
 
 
+def test_a_worker_from_scratch_with_its_parents_settings_leaves_a_scratch_observation(tmp_path):
+    from pokerlab.rl.train import record_sweep_observation
+
+    args = train_args(
+        tmp_path, "--parent-label", "p", "--parent-checkpoint", str(tmp_path / "p.pt"),
+        "--parent-rating", "1800",
+    )
+    record_sweep_observation(
+        args, label="c", parent_rating=1800.0, parent_settings=PARENT_SETTINGS,
+        rating=1790.0, cpu_seconds=10.0,
+    )
+    [seen] = read_observations(tmp_path)
+    assert seen.weights == WEIGHTS_SCRATCH and seen.gain == -10.0
+
+
+def test_a_resumed_worker_leaves_an_inherited_observation(tmp_path):
+    from pokerlab.rl.train import record_sweep_observation
+
+    record_sweep_observation(
+        train_args(tmp_path, "--resume", "--parent-label", "p"), label="c", parent_rating=1500.0,
+        parent_settings=PARENT_SETTINGS, rating=1510.0, cpu_seconds=10.0,
+    )
+    [seen] = read_observations(tmp_path)
+    assert seen.weights == WEIGHTS_INHERITED
+
+
 @pytest.mark.parametrize(
     "extra, parent_settings",
     [
-        (["--parent-label", "p"], PARENT_SETTINGS),  # not resumed
+        (["--parent-label", "p"], PARENT_SETTINGS),  # neither resumed nor told whose settings
         (["--resume"], PARENT_SETTINGS),  # a parent nobody named
         (["--resume", "--parent-label", "p"], {}),  # a parent with no settings on record
     ],

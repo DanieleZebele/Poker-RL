@@ -138,6 +138,7 @@ start() {
         ${ITERATION_FLAGS[@]+"${ITERATION_FLAGS[@]}"} \
         --state-dir "$ROOT" --work-dir "$ROOT/work" --models-dir "$MODELS" \
         --log-dir "$ROOT/logs/loop" --machine "$MACHINE" \
+        --sysmon-local "/var/tmp/pokerlab-sysmon-$MACHINE.log" \
         ${POOL_FLAGS[@]+"${POOL_FLAGS[@]}"} \
         --benchmark-dir "$BENCHMARK" \
         --seed-base "$seed" --top 15 \

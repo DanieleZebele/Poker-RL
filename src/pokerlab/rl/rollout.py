@@ -17,8 +17,9 @@ import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
-from pokerlab.cards.card import Card
+from pokerlab.cards.card import Card, Rank, Suit
 from pokerlab.engine.actions import Action, LegalAction
+from pokerlab.engine.arranged_deal import ArrangingRandom, deal_positions
 from pokerlab.engine.history import HandHistory
 from pokerlab.engine.stats import StatsTracker, analyse_hand
 from pokerlab.engine.table import Table
@@ -29,6 +30,7 @@ from pokerlab.rl.belief_inputs import NEAR_COMBOS, MemoryTracker
 from pokerlab.rl.style_log import SIZE_GROUPS, STYLE_WINDOW, size_group
 from pokerlab.rl.styles import StyleConfig
 from pokerlab.rl.table_mix import TableMix
+from pokerlab.rl.value_diagnostics import street_label
 
 STYLE_PLAYER = "learner"
 
@@ -182,6 +184,26 @@ class SeatProxy(Player):
         return self.inner.act(observation, legal_actions)
 
 
+DANGER_TEXTURES = ("flush4",)
+
+
+def danger_board(rng: random.Random, num_players: int, texture: str = "flush4") -> dict[int, Card]:
+    """Where to deal a dangerous river board, as `ArrangingRandom` placements. `flush4`: exactly four
+    cards of one suit among the five (any four ranks of a random suit, one card of another suit), in
+    a random order, so the fourth suited card falls on the flop, the turn or the river alike. The hole
+    cards are left to the shuffle: given the board, every hand still holds what it would."""
+    if texture not in DANGER_TEXTURES:
+        raise ValueError(f"unknown danger texture {texture!r}: one of {DANGER_TEXTURES}")
+    suit = rng.choice(list(Suit))
+    suited = [Card(rank, suit) for rank in rng.sample(list(Rank), 4)]
+    other = rng.choice([Card(rank, s) for s in Suit if s != suit for rank in Rank])
+    board = [*suited, other]
+    rng.shuffle(board)
+    positions = deal_positions(num_players)
+    slots = [*positions["flop"], *positions["turn"], *positions["river"]]
+    return dict(zip(slots, board, strict=True))
+
+
 class TableBank:
     """One `Table` per table size, built the first time that size is needed.
 
@@ -213,6 +235,8 @@ class TableBank:
         self.hole_cards: dict[int, tuple[Card, Card]] = {}
         # And the five community cards the hand will have (the engine's `runout`).
         self.runout: tuple[Card, ...] = ()
+        # Cards the next hand must deal where (`arrange_next`), or None for an ordinary shuffle.
+        self._arranged: dict[int, Card] | None = None
 
     def _entry(self, num_players: int, slot: int = 0) -> tuple[Table, list[SeatProxy]]:
         entry = self._tables.get((slot, num_players))
@@ -257,12 +281,28 @@ class TableBank:
         table.stats_tracker = StatsTracker()
         table.memory_tracker = MemoryTracker()
 
+    def arrange_next(self, placements: dict[int, Card]) -> None:
+        """Deal the next hand with these cards at these positions of the deal order
+        (`engine/arranged_deal.py`), the rest shuffled as usual: a training curriculum's way to
+        meet a rare board more often (`SelfPlayCollector(danger_boards=)`). One hand only."""
+        self._arranged = dict(placements)
+
     def play_hand(self, num_players: int, slot: int = 0) -> tuple[list[int], list[int]]:
         """One hand from freshly drawn stacks: `(stacks before, stacks after)`."""
         table, _proxies = self._entry(num_players, slot)
         before = self.mix.draw_stacks(self._stack_rng, num_players)
         table.stacks = list(before)
-        self.last_hand = table.play_hand().hand_history
+        arranged, self._arranged = self._arranged, None
+        if arranged is None:
+            self.last_hand = table.play_hand().hand_history
+        else:
+            # `Table` uses its rng only to shuffle, once per hand: lending it an arranging one
+            # for this hand deals the chosen cards through the engine's own dealing.
+            table._rng = ArrangingRandom(arranged, seed=self._rng.random())
+            try:
+                self.last_hand = table.play_hand().hand_history
+            finally:
+                table._rng = self._rng
         return before, list(table.stacks)
 
     def play_session(
@@ -341,7 +381,11 @@ class SelfPlayCollector:
         critic: CriticFns,
         critic_runout: bool = False,
         child_setup: Callable[[int], None] | None = None,
+        danger_boards: float = 0.0,
+        danger_texture: str = "flush4",
     ) -> None:
+        if not 0.0 <= danger_boards <= 1.0:
+            raise ValueError("danger_boards is a share of the hands, between 0 and 1")
         if table_hands < 1 or concurrent_tables < 1:
             raise ValueError("table_hands and concurrent_tables must be at least 1")
         if allin_runouts < 0:
@@ -379,6 +423,17 @@ class SelfPlayCollector:
         self._bank = TableBank(mix, self._rng)
         # Its own rng, so the boards it imagines never touch the deals.
         self._runout_rng = random.Random(self._rng.random())
+        # A curriculum, training only and off by default: this share of the hands is dealt a
+        # dangerous river board (`danger_board`), and only their river decisions are trained on.
+        # The earlier streets of such a hand would teach a false future (the flush comes too
+        # often: suited hands and draws would look better than they are); on the river nothing
+        # is left to come and every hole card is still as likely as at a real table given the
+        # board, so a river decision of a rigged hand is a fair sample of a rare spot, only more
+        # frequent. Its own rng, drawn only when it is on, so a run without it deals as before.
+        self._danger_boards = danger_boards
+        self._danger_texture = danger_texture
+        self._danger_rng = random.Random(self._rng.random()) if danger_boards > 0 else None
+        self.danger_hands = 0
         # One learner per seat index, shared by every table size: a learner holds
         # no per-table state, and its seat comes from the observation.
         self._learners = [
@@ -541,6 +596,10 @@ class SelfPlayCollector:
         proxies = self._bank.seats(num_players, slot)
         learner_seats = self._seat(session, proxies)
         self._pending = {}
+        rigged = self._danger_rng is not None and self._danger_rng.random() < self._danger_boards
+        if rigged:
+            self._bank.arrange_next(danger_board(self._danger_rng, num_players, self._danger_texture))
+            self.danger_hands += 1
         before, after = self._bank.play_hand(num_players, slot)
         self._record_style(learner_seats)
         expected = (
@@ -551,6 +610,10 @@ class SelfPlayCollector:
 
         trajectories: list[HandTrajectory] = []
         for seat, decisions in self._pending.items():
+            if rigged:
+                decisions = [d for d in decisions if street_label(d.features) == "river"]
+                if not decisions:
+                    continue
             reward = (after[seat] - before[seat]) / self._mix.big_blind
             trained = expected[seat] / self._mix.big_blind if expected is not None else reward
             decisions[-1].reward = trained * self._reward_scale
@@ -649,6 +712,8 @@ class SelfPlayCollector:
                 self._bank = TableBank(self._mix, self._rng)
                 self._bank.reseed(seeds[job])
                 self._runout_rng.seed(self._rng.random())
+                if self._danger_rng is not None:
+                    self._danger_rng.seed(self._rng.random())
                 if self._child_setup is not None:
                     self._child_setup(seeds[job])
                 session = self._open_table(0, sizes[job])

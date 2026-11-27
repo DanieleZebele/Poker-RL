@@ -37,6 +37,7 @@ from pokerlab.rl.benchmark import (
 )
 from pokerlab.rl.device import resolve_device, resolve_update_device
 from pokerlab.rl.diversity import DEFAULT_PROBES, DEFAULT_PROTECT_TOP
+from pokerlab.rl.early_stop import EarlyStop, effective_min_iterations
 from pokerlab.rl.equity_net import (
     encoder_config,
     equity_net_from_checkpoint,
@@ -115,6 +116,7 @@ from pokerlab.rl.ppo import (
     shrink_and_perturb,
 )
 from pokerlab.rl.rollout import (
+    DANGER_TEXTURES,
     DEFAULT_CONCURRENT_TABLES,
     DEFAULT_TABLE_HANDS,
     CriticFns,
@@ -127,7 +129,12 @@ from pokerlab.rl.rollout import (
 from pokerlab.rl.siblings import sibling_parsers
 from pokerlab.rl.style_log import format_style_line, merge_style
 from pokerlab.rl.styles import StyleConfig, add_style_arguments, style_config_from_args
-from pokerlab.rl.sweep_log import SweepObservation, write_observation
+from pokerlab.rl.sweep_log import (
+    WEIGHTS_INHERITED,
+    WEIGHTS_SCRATCH,
+    SweepObservation,
+    write_observation,
+)
 from pokerlab.rl.table_mix import (
     DEFAULT_SESSION_HANDS,
     TableMix,
@@ -294,6 +301,10 @@ class TrainConfig:
     # Boards a hand closed before the river is averaged over for its training reward
     # (`rl/allin_reward.py`); 0 trains on the chips that moved.
     allin_runouts: int = DEFAULT_ALLIN_RUNOUTS
+    # A curriculum, off: the share of the hands dealt a dangerous river board, of which only the
+    # river decisions are trained on (`SelfPlayCollector(danger_boards=)`).
+    danger_boards: float = 0.0
+    danger_texture: str = "flush4"
     # The critic in hindsight: its equities on the hand's whole board (`SelfPlayCollector`).
     critic_runout: bool = False
     # Oracle guiding (feature version 5): the share of the opponents' true cards mixed into the
@@ -422,6 +433,8 @@ class SelfPlayTrainer:
             critic=critic,
             critic_runout=self._train.critic_runout,
             child_setup=_prepare_collector_copy,
+            danger_boards=self._train.danger_boards,
+            danger_texture=self._train.danger_texture,
         )
 
     @property
@@ -1012,6 +1025,48 @@ def parent_shape_mismatch(
 
 
 _NETWORK_OF: dict[str, tuple | None] = {}
+_SCRATCH_RUN_OF: dict[str, bool] = {}
+
+
+def parent_run_metadata(path: str | Path) -> dict | None:
+    """The metadata a published checkpoint carries, or None when it cannot be read."""
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except Exception:  # noqa: BLE001 - torch raises whatever the mount felt like
+        return None
+    metadata = checkpoint.get("metadata") if isinstance(checkpoint, dict) else None
+    return metadata if isinstance(metadata, dict) else None
+
+
+def run_resumed(metadata: dict) -> bool:
+    """Whether the run that published a model resumed from a parent's weights. Models of
+    before `resumed` was recorded say it by their `parent_label`, which was given only to a
+    run that resumed."""
+    if "resumed" in metadata:
+        return bool(metadata["resumed"])
+    return bool(metadata.get("parent_label"))
+
+
+def scratch_run_filter() -> Callable[[str | Path], bool]:
+    """A test for "this checkpoint is the final model of a run trained from scratch": not a
+    snapshot (whose rating is that of a run cut short) and not a run that resumed weights.
+
+    What a run with `inherit_weights` off takes its settings from: its gain is then the step's
+    alone, measured against a parent that also started from nothing. Remembered for the life of
+    the process like `same_network_filter`; an unreadable file is not a parent."""
+
+    def accepts(path: str | Path) -> bool:
+        key = str(path)
+        if key not in _SCRATCH_RUN_OF:
+            metadata = parent_run_metadata(path)
+            _SCRATCH_RUN_OF[key] = (
+                metadata is not None
+                and metadata.get("snapshot_iteration") is None
+                and not run_resumed(metadata)
+            )
+        return _SCRATCH_RUN_OF[key]
+
+    return accepts
 
 
 def same_network_filter(
@@ -1163,12 +1218,13 @@ def record_sweep_observation(
 ) -> None:
     """Leave the evidence the sweep optimizer learns from, if this run has a parent.
 
-    Only a run that resumed from a named parent whose settings are on record has a
-    step to report; any other leaves nothing, and a failure to write is reported and
-    swallowed -- a finished, published model must not become a failed run over a
-    side file.
+    Only a run with a named parent whose settings are on record has a step to report: one
+    that resumed from it (`weights` "inherited"), or one that took only its settings and
+    trained from scratch (`--parent-checkpoint`, `weights` "scratch": `poker-loop` with
+    `inherit_weights` off). Any other leaves nothing, and a failure to write is reported and
+    swallowed -- a finished, published model must not become a failed run over a side file.
     """
-    if not (args.resume and args.parent_label and parent_settings):
+    if not (args.parent_label and parent_settings and (args.resume or args.parent_checkpoint)):
         return
     settings = recorded_axes(run_metadata(args))
     try:
@@ -1183,6 +1239,7 @@ def record_sweep_observation(
                 settings=settings,
                 parent_settings=parent_settings,
                 machine=args.machine,
+                weights=WEIGHTS_INHERITED if args.resume else WEIGHTS_SCRATCH,
             ),
         )
     except OSError as error:
@@ -1397,6 +1454,7 @@ def publish_snapshot(
     *,
     run_id: str,
     k_schedule,
+    early_stop: EarlyStop | None = None,
 ) -> str | None:
     """Publish the model the run has now, at the rating the frozen anchors give it.
 
@@ -1409,7 +1467,12 @@ def publish_snapshot(
     when it could not be rated (no anchors yet) -- a snapshot is only worth publishing with the
     rating the anchors give it, so there is no fallback to the pool's number. The file lives under
     a name the loop's sweep does not publish (`snapshot-*`): a worker that dies mid-pass leaves
-    nothing behind that would enter the ranking on an unearned rating."""
+    nothing behind that would enter the ranking on an unearned rating.
+
+    With `early_stop`, the snapshot's bb/100 is its reading: when it says stop
+    (`early_stop.triggered`), the snapshot is **not** published -- these weights are the run's
+    final model, which the run publishes next with its own pass, and one set of weights should
+    not enter the store under two labels."""
     from pokerlab.rl.benchmark import rate_against_benchmark
 
     iteration = trainer.iteration
@@ -1453,6 +1516,15 @@ def publish_snapshot(
             print(f"        snapshot i{iteration}: niente ancore per valutarlo, non lo pubblico")
             return None
         trainer.adopt_rating(rated.rating_after)
+        if early_stop is not None and early_stop.observe(iteration, rated.bb_per_100):
+            print(
+                f"        snapshot i{iteration}: {rated.bb_per_100:+.1f} bb/100 su {rated.sessions} "
+                f"sessioni contro {rated.opponents} ancore; early stop: nessun miglioramento da "
+                f"{early_stop.since_best} snapshot (migliore {early_stop.best:+.1f} a "
+                f"i{early_stop.best_iteration}), mi fermo qui e lo pubblico come modello finale",
+                flush=True,
+            )
+            return None
         style, style_hands = merge_style(
             {name: list(pair) for name, pair in trainer.style_rates.items()},
             trainer.style_hands,
@@ -1705,6 +1777,15 @@ def build_parser() -> argparse.ArgumentParser:
         "drops the runout's luck from the value target); 0 trains on the chips that "
         "moved. Training only: every reported and rated result is the real chips",
     )
+    parser.add_argument(
+        "--danger-boards", type=float, default=TrainConfig.danger_boards,
+        help="a curriculum, training only: this share of the hands is dealt a dangerous river board "
+        "(--danger-texture) and only their river decisions are trained on; 0 = off",
+    )
+    parser.add_argument(
+        "--danger-texture", default=TrainConfig.danger_texture, choices=DANGER_TEXTURES,
+        help="the board of --danger-boards: flush4 = exactly four cards of one suit by the river",
+    )
     add_oracle_arguments(parser)
     add_raise_sizing_argument(parser)
     parser.add_argument(
@@ -1732,6 +1813,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the published model this run resumed from, given by `poker-loop`; "
         "recorded in the published model and, with the parent's settings, in the "
         "sweep log the optimizer learns from (`rl/sweep_log.py`)",
+    )
+    parser.add_argument(
+        "--parent-checkpoint", type=Path, default=None,
+        help="the published model whose settings this run took without its weights, given by "
+        "`poker-loop` with inherit_weights off: read only for the settings it records, so the "
+        "finished run can say what its step from them gained (`rl/sweep_log.py`)",
+    )
+    parser.add_argument(
+        "--parent-rating", type=float, default=None,
+        help="that parent's rating in the ledger when this run started, given by `poker-loop`: "
+        "the other half of the gain a run from scratch reports",
     )
     parser.add_argument(
         "--initial-rating", type=float, default=None,
@@ -1800,6 +1892,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--snapshot-benchmark-sessions", type=int, default=DEFAULT_BENCHMARK_SESSIONS,
         help="rated sessions of --session-hands hands a snapshot plays against the frozen "
         "anchors to earn its published rating (the final model plays --benchmark-sessions)",
+    )
+    parser.add_argument(
+        "--early-stop-patience", type=int, default=0,
+        help="stop the run when this many snapshots in a row (--snapshot-every) have not beaten "
+        "the best bb/100 against the anchors any earlier snapshot reached; the model of that "
+        "moment is then the final one (0: never, the run goes to --iterations)",
+    )
+    parser.add_argument(
+        "--early-stop-min-iterations", type=int, default=0,
+        help="never stop early before this iteration, nor before the oracle ends "
+        "(--belief-oracle-iterations)",
     )
     parser.add_argument(
         "--benchmark-resident", type=int, default=DEFAULT_RESIDENT_ANCHORS,
@@ -1984,6 +2087,8 @@ def main() -> None:
             table_hands=args.table_hands,
             concurrent_tables=args.concurrent_tables,
             allin_runouts=args.allin_runouts,
+            danger_boards=args.danger_boards,
+            danger_texture=args.danger_texture,
             critic_runout=args.critic_runout,
             belief_oracle=args.belief_oracle,
             belief_oracle_iterations=args.belief_oracle_iterations,
@@ -2047,6 +2152,32 @@ def main() -> None:
         print(
             f"resumed from {args.checkpoint} "
             f"(rating ereditato {trainer.learner_rating:.0f})"
+        )
+    elif args.parent_label and args.parent_checkpoint is not None:
+        # The parent's settings without its weights (`poker-loop` with inherit_weights off):
+        # read for the step the sweep log will report, with the parent's rating in the ledger
+        # when this run started as the other half of the gain. No rating, no observation.
+        parent_settings = recorded_axes(parent_run_metadata(args.parent_checkpoint))
+        if args.parent_rating is not None and math.isfinite(args.parent_rating):
+            parent_rating = float(args.parent_rating)
+        else:
+            parent_settings = {}
+        print(
+            f"pesi da zero, iperparametri di {args.parent_label}"
+            + (f" (rating {parent_rating:.0f})" if parent_settings else ""),
+            flush=True,
+        )
+    early_stop = EarlyStop(
+        patience=args.early_stop_patience if args.snapshot_every > 0 else 0,
+        min_iterations=effective_min_iterations(
+            args.early_stop_min_iterations, args.belief_oracle, args.belief_oracle_iterations
+        ),
+    )
+    if early_stop.patience:
+        print(
+            f"early stop: dopo {early_stop.patience} snapshot senza un nuovo massimo contro le "
+            f"ancore, non prima dell'iterazione {early_stop.min_iterations}",
+            flush=True,
         )
 
     run_id = time.strftime("%Y%m%d-%H%M%S")
@@ -2190,7 +2321,11 @@ def main() -> None:
             and iteration % args.snapshot_every == 0
             and iteration < args.iterations
         ):
-            publish_snapshot(args, trainer, mix, run_id=run_id, k_schedule=k_schedule)
+            publish_snapshot(
+                args, trainer, mix, run_id=run_id, k_schedule=k_schedule, early_stop=early_stop
+            )
+            if early_stop.triggered:
+                break
 
     # **The model that is kept is the one the run ends with**, and it is written
     # once, here. It has to be written before the benchmark pass: that pass
@@ -2314,6 +2449,7 @@ def main() -> None:
             "benchmark_bb100": benchmark_bb100,
             "benchmark_bb100_by_size": benchmark_by_size,
             "benchmark_hands": benchmark_hands,
+            "early_stop": early_stop.summary(),
             # How the model plays at the end of training (events, opportunities over
             # its last `STYLE_WINDOW` seat-hands), kept with the weights it describes.
             "style": final_style,

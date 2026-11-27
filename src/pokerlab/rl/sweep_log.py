@@ -20,6 +20,11 @@ to open the published checkpoints (3 MB each, thousands of them, on NFS).
   would be charged for sharing a box with a slow one.
 - **Readers are tolerant**: a half-written, foreign or non-finite file is skipped,
   never an error, because a supervisor must not die reading evidence.
+- **Two kinds of child, never mixed** (`weights`): one that resumed its parent's weights
+  (`inherited`, every record written before the field existed) and one that took only its
+  parent's settings and trained from scratch (`scratch`, `poker-loop` with `inherit_weights`
+  off). Their gains mean different things -- a fine-tune of a top model against a whole run --
+  so the optimizer reads only the kind the fleet is making now (`read_observations(weights=)`).
 
 Pure Python, no torch, like the other modules the supervisor and the dashboard
 read.
@@ -36,6 +41,8 @@ from pathlib import Path
 
 SWEEP_DIRNAME = "sweep"
 SCHEMA_VERSION = 1
+WEIGHTS_INHERITED = "inherited"
+WEIGHTS_SCRATCH = "scratch"
 
 
 @dataclass(frozen=True)
@@ -49,6 +56,7 @@ class SweepObservation:
     parent_settings: dict[str, float]  # the parent's axes: the step is the difference
     machine: str = ""
     time: float = 0.0  # when it was written (epoch seconds)
+    weights: str = WEIGHTS_INHERITED  # whether the child resumed its parent's weights
 
     @property
     def gain(self) -> float:
@@ -112,15 +120,20 @@ def _parse(text: str) -> SweepObservation | None:
         settings=settings,
         parent_settings=parent_settings,
         machine=str(raw.get("machine", "")),
+        weights=str(raw.get("weights", WEIGHTS_INHERITED)),
         **scalars,
     )
 
 
-def read_observations(global_dir: str | Path, limit: int | None = None) -> list[SweepObservation]:
-    """The most recent `limit` observations (all if None), oldest first.
+def read_observations(
+    global_dir: str | Path, limit: int | None = None, weights: str | None = None
+) -> list[SweepObservation]:
+    """The most recent `limit` observations (all if None), oldest first; with `weights`, only
+    the children of that kind, the `limit` counted among them.
 
     "Recent" is by file modification time, which costs one `stat` per file and no
-    read, so a store of thousands is listed cheaply and only the window is opened.
+    read, so a store of thousands is listed cheaply and only the window is opened
+    (with `weights`, files are opened newest first until the window is full).
     """
     directory = _directory(global_dir)
     if not directory.is_dir():
@@ -137,14 +150,27 @@ def read_observations(global_dir: str | Path, limit: int | None = None) -> list[
     except OSError:
         return []
     entries.sort(key=lambda pair: pair[0])
-    if limit is not None and limit > 0:
-        entries = entries[-limit:]
-    found: list[SweepObservation] = []
-    for _mtime, path in entries:
-        try:
-            observation = _parse(path.read_text(encoding="utf-8"))
-        except OSError:
-            continue
-        if observation is not None:
-            found.append(observation)
-    return found
+    if weights is None:
+        if limit is not None and limit > 0:
+            entries = entries[-limit:]
+        found: list[SweepObservation] = []
+        for _mtime, path in entries:
+            observation = _read(path)
+            if observation is not None:
+                found.append(observation)
+        return found
+    newest_first: list[SweepObservation] = []
+    for _mtime, path in reversed(entries):
+        observation = _read(path)
+        if observation is not None and observation.weights == weights:
+            newest_first.append(observation)
+            if limit is not None and 0 < limit <= len(newest_first):
+                break
+    return newest_first[::-1]
+
+
+def _read(path: Path) -> SweepObservation | None:
+    try:
+        return _parse(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
