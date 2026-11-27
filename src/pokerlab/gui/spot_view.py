@@ -55,6 +55,7 @@ from pokerlab.gui.spot_table import (
     chair_slot,
 )
 from pokerlab.rl.action_space import RAISE_BINS
+from pokerlab.rl.belief_inputs import MemoryTracker, memory_hand_from_actions
 from pokerlab.vision.regions import DEALER_TABLE_SIZES, DEFAULT_TABLE_SIZE
 
 # One wheel notch over a bet or raise amount moves it by this many big blinds.
@@ -134,7 +135,7 @@ STATS_PER_LINE = 3
 # Lines of the models' advice panel: the action drawn, every option of the first model
 # (two or three lines wrapped), then a line a model; the list of actions above it takes
 # the rest of the height.
-ADVICE_LINES = 12
+ADVICE_LINES = 16
 # The chairs in the middle of the top and bottom edges have room sideways and none
 # up and down (the felt is right there): their cards and actions go to the right of
 # the player's details instead of under them, or the box grew over the felt.
@@ -439,6 +440,11 @@ class SpotFrame(ttk.Frame):
         # Chairs seen with their cards face up during this hand (a showdown); emptied with
         # the actions, so a new hand starts without it.
         self._showdown_chairs: set[int] = set()
+        # The cards read on the chairs that showed them at this hand's showdown, written in the
+        # actions box beside the player; `_showdown_news` asks for the redraw when one arrives.
+        self._showdown_cards: dict[int, list[str]] = {}
+        self._showdown_board: list[str] = []
+        self._showdown_news = False
         # The actions box: the lines of the hand on screen, and those of the hands before it.
         self._hand_log: list[str] = []
         self._past_hand_logs: list[list[str]] = []
@@ -451,6 +457,11 @@ class SpotFrame(ttk.Frame):
         # the models as at every table they were trained on. Keyed by chair, which is what
         # stays put from one hand to the next; see `_record_finished_hand`.
         self.stats = StatsTracker()
+        # The belief networks' memory of the players, fed with the same hands as `stats` and
+        # started afresh with it. It has no `forget`: a player who leaves is a new identity on
+        # that chair (`_memory_id`), so whoever sits there next starts as never seen.
+        self.memory = MemoryTracker()
+        self._chair_occupants: dict[int, int] = {}
         # Chairs read empty in a row, and the chairs whose player has left during the hand
         # on the screen: see `_note_players_leaving`.
         self._empty_readings: dict[int, int] = {}
@@ -773,7 +784,18 @@ class SpotFrame(ttk.Frame):
             script=list(self.script),
             stacks=stacks,
             seat_stats=seat_stats,
+            memory=None if self.fresh_opponents_var.get() else self.memory,
+            memory_ids={seat: self._memory_id(chair) for seat, chair in enumerate(self.layout.order())},
         )
+
+    def _memory_id(self, chair: int) -> str:
+        return f"chair{chair}#{self._chair_occupants.get(chair, 0)}"
+
+    def _forget_chair(self, chair: int) -> None:
+        """Whoever sat on `chair` is gone: its statistics are dropped and the memory, which keeps
+        hands and not players, reads the next one under a new identity."""
+        self.stats.forget(self._stats_id(chair))
+        self._chair_occupants[chair] = self._chair_occupants.get(chair, 0) + 1
 
     def _fresh_opponents_toggled(self) -> None:
         self.app.spot_fresh_opponents = self.fresh_opponents_var.get()
@@ -798,12 +820,15 @@ class SpotFrame(ttk.Frame):
                 continue
             self._empty_readings[chair] = self._empty_readings.get(chair, 0) + 1
             if self._empty_readings[chair] >= EMPTY_READINGS_TO_FORGET:
-                self.stats.forget(self._stats_id(chair))
+                self._forget_chair(chair)
                 self._left_chairs.add(chair)
 
     def reset_stats(self) -> None:
-        """Forget everything seen so far (another table, say) and redraw."""
+        """Forget everything seen so far (another table, say) and redraw: the statistics and the
+        belief networks' memory of the players, as a training table starts both afresh."""
         self.stats = StatsTracker()
+        self.memory = MemoryTracker()
+        self._chair_occupants = {}
         self.refresh()
 
     def _record_finished_hand(self) -> None:
@@ -838,6 +863,51 @@ class SpotFrame(ttk.Frame):
             board_cards=self._board_reached(state.records),
             player_ids=ids,
         )
+        self.memory.record_memory_hand(memory_hand_from_actions(
+            state.records,
+            dealt=list(seats),
+            button_seat=0,
+            big_blind=self._big_blind(),
+            player_ids={seat: self._memory_id(chair) for seat, chair in enumerate(self.layout.order())},
+            results_bb=self._hand_results_bb(state.records),
+            shown_cards=self._shown_hands(),
+            board=[parse_card(card) for card in self._showdown_board],
+        ))
+
+    def _shown_hands(self) -> dict[int, tuple]:
+        """The opponents' cards read at this hand's showdown, by engine seat, as `Card`s: what the
+        belief memory takes as shown (the others stay "not shown", a muck). Only cards the reader
+        trusted get here (`ScreenReader`: several readings agreeing, no card twice)."""
+        shown = {}
+        for seat, chair in enumerate(self.layout.order()):
+            cards = self._showdown_cards.get(chair)
+            if cards and len(cards) == 2 and self._showdown_board:
+                shown[seat] = (parse_card(cards[0]), parse_card(cards[1]))
+        return shown
+
+    def _hand_results_bb(self, records) -> dict[int, float]:
+        """What each seat's stack did in the hand just left, in big blinds, as far as it is known:
+        the last stack read against the starting one where the screen gave both, else a player
+        who folded lost what it put in and anyone else counts 0 (nobody knows who won)."""
+        big_blind = self._big_blind()
+        committed: dict[int, int] = {}
+        folded: set[int] = set()
+        for record in records:
+            committed[record.seat] = committed.get(record.seat, 0) + record.stack_before - record.stack_after
+            if record.action_type is ActionType.FOLD:
+                folded.add(record.seat)
+        last = self._last_view.stacks if self._last_view is not None else {}
+        results: dict[int, float] = {}
+        for seat, chair in enumerate(self.layout.order()):
+            if chair in self._stacks_from_screen and seat in last:
+                try:
+                    start = self._chips(self.stack_vars[chair], "Stack")
+                except ValueError:
+                    continue
+                results[seat] = (last[seat] - start) / big_blind
+            elif seat in folded:
+                results[seat] = -committed.get(seat, 0) / big_blind
+        return results
 
     def _complete_hand(self) -> None:
         """At a hand boundary, finish the hand the screen has left from its last picture.
@@ -1246,7 +1316,7 @@ class SpotFrame(ttk.Frame):
             # ... and then forget whoever left during it, or the hand they played would be
             # the first one of the player sitting there next.
             for chair in self._left_chairs:
-                self.stats.forget(self._stats_id(chair))
+                self._forget_chair(chair)
             self._left_chairs.clear()
         ante_changed = self._read_ante(reading, new_hand=change.new_hand or change.dealer is not None)
         if reading.seats is not None:
@@ -1303,10 +1373,11 @@ class SpotFrame(ttk.Frame):
             f"Schermo ({time.strftime('%H:%M:%S')}): mano {hole}, board {board}{dealer}{seats}"
             f"{self._sync_note}{statistics}{problems}"
         )
-        if change.any or synced or stacks_moved or ante_changed:
+        cards_news, self._showdown_news = self._showdown_news, False
+        if change.any or synced or stacks_moved or ante_changed or cards_news:
             self.refresh()
-        self._log_reading(reading, change.any or synced or ante_changed)
-        return change.any or synced or ante_changed
+        self._log_reading(reading, change.any or synced or ante_changed or cards_news)
+        return change.any or synced or ante_changed or cards_news
 
     def _table_view(self, reading):
         """The reading in the engine's seat numbers and chips, for `action_sync`."""
@@ -1367,7 +1438,15 @@ class SpotFrame(ttk.Frame):
         self._last_view = view
         if not self.script:
             self._showdown_chairs = set()  # a new hand (or none yet): no showdown in it
+            self._showdown_cards = {}
+            self._showdown_board = []
         self._showdown_chairs |= {self.layout.chair_of(seat) for seat in view.shown}
+        for client_seat, cards in (reading.shown_cards or {}).items():
+            chair = chair_for_client_seat(self.table_size, client_seat)
+            if chair in self.layout.chairs and self._showdown_cards.get(chair) != cards:
+                self._showdown_cards[chair] = cards
+                self._showdown_board = list(reading.board or [])
+                self._showdown_news = True
         try:
             healed = self._heal_script(view)
             spot = self.build_spot()
@@ -1445,6 +1524,7 @@ class SpotFrame(ttk.Frame):
                 f"dealer={reading.dealer} seats={reading.seats} bets={reading.bets} "
                 f"stacks={reading.stacks} pot={reading.pot} my_turn={reading.my_turn} "
                 f"shown={sorted(reading.shown) if reading.shown is not None else None} "
+                f"shown_cards={reading.shown_cards} "
                 f"| script[{len(self.script)}]={script} | {where}{self._sync_note}\n"
             )
             with SCREEN_LOG.open("a", encoding="utf-8") as out:
@@ -1522,7 +1602,7 @@ class SpotFrame(ttk.Frame):
         for seat, state in seats.items():
             chair = chair_for_client_seat(self.table_size, seat)
             if state == SEAT_EMPTY:
-                self.stats.forget(self._stats_id(chair))  # whoever sits there next is someone else
+                self._forget_chair(chair)  # whoever sits there next is someone else
             if seat in seated and self.layout.add(chair):
                 self.stack_vars[chair].set(DEFAULT_STACK_BB)
                 self.name_vars[chair].set(f"Avv. {chair}")
@@ -1644,6 +1724,7 @@ class SpotFrame(ttk.Frame):
             folded = {seat for seat, action in state.taken if action.action_type is ActionType.FOLD}
             players = [
                 f"{self._player_name(chair)} ({names[seat]})"
+                + (f" [{' '.join(self._showdown_cards[chair])}]" if chair in self._showdown_cards else "")
                 for seat, chair in enumerate(self.layout.order()) if seat not in folded
             ]
             if len(players) > 1:
@@ -1708,11 +1789,20 @@ class SpotFrame(ttk.Frame):
             rank = self._model_ranks.get(item.label, index)
             # One line a model, its likeliest action; every option only for the first, the
             # one the action is drawn from -- all five in full did not fit the panel.
-            lines.append(
+            line = (
                 f"#{rank} (elo {item.rating:.0f}) -> "
                 f"{describe_action(item.best.action, state.observation, spot.big_blind)}"
                 f" {item.best.probability:.0%}"
             )
+            if item.unseen is not None:
+                # Side by side: with the memory of the players, and with it cleared (every
+                # opponent never seen), which is what "Azzera statistiche" would give.
+                line += (
+                    f"  | azzerata: "
+                    f"{describe_action(item.unseen.best.action, state.observation, spot.big_blind)}"
+                    f" {item.unseen.best.probability:.0%}"
+                )
+            lines.append(line)
             if index > 1:
                 continue
             # Every option as the action it is in this hand ("check", "bet 2,25 BB", "raise a
@@ -1725,6 +1815,14 @@ class SpotFrame(ttk.Frame):
                     for b in item.bins if b.probability >= 0.01
                 )
             )
+            if item.unseen is not None:
+                lines.append(
+                    "  azzerata: "
+                    + ", ".join(
+                        f"{describe_action(b.action, state.observation, spot.big_blind)} {b.probability:.0%}"
+                        for b in item.unseen.bins if b.probability >= 0.01
+                    )
+                )
         self._write(self.advice, "\n".join(lines), bold_lines)
 
     def _sampled_action(self, item, spot: Spot):

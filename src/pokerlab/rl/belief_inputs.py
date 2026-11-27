@@ -272,6 +272,36 @@ def memory_hand(hand: HandHistory, player_ids: Mapping[int, str]) -> MemoryHand:
     return MemoryHand(read.tokens, read.actors, tuple(board + [-1] * (5 - len(board))), tuple(players))
 
 
+def memory_hand_from_actions(
+    actions: Sequence[ActionRecord],
+    dealt: Sequence[int],
+    button_seat: int,
+    big_blind: int,
+    player_ids: Mapping[int, str],
+    results_bb: Mapping[int, float],
+    shown_cards: Mapping[int, tuple[Any, Any]] | None = None,
+    board: Sequence[Any] = (),
+) -> MemoryHand:
+    """A hand known only from its actions (the spot screen reads a table, it never sees the
+    opponents' cards unless one shows them): a player is read as not shown, its cards left out,
+    unless `shown_cards` holds its two (`Card`s, read at a showdown), when the board (`board`,
+    the final one) goes with them as the memory reads a shown hand. Each player's result is
+    as given (0 for a seat not in `results_bb`)."""
+    read = action_tokens(actions, dealt, button_seat, big_blind)
+    shown_cards = shown_cards or {}
+    indices = [card_index(card) for card in board]
+    players = tuple(
+        MemoryPlayer(
+            player_ids[seat], seat, seat in shown_cards,
+            (card_index(shown_cards[seat][0]), card_index(shown_cards[seat][1])) if seat in shown_cards else (-1, -1),
+            float(results_bb.get(seat, 0.0)),
+        )
+        for seat in sorted(dealt)
+    )
+    final_board = tuple(indices + [-1] * (5 - len(indices))) if shown_cards else (-1,) * 5
+    return MemoryHand(read.tokens, read.actors, final_board, players)
+
+
 # What a reader of the memory passes to bring its own states up to date: the hands it has not
 # read yet, in order, and its states by player id (missing: never seen), which it updates.
 MemoryUpdate = Callable[[Sequence[MemoryHand], dict[str, Any]], None]
@@ -307,6 +337,12 @@ class MemoryTracker:
 
     def record(self, hand: HandHistory, player_ids: Mapping[int, str]) -> None:
         self._hands.append((hand, dict(player_ids)))
+        self._count += 1
+        self._drop_read()
+
+    def record_memory_hand(self, hand: MemoryHand) -> None:
+        """Keep a hand already read as the memory reads it (the spot screen has no `HandHistory`)."""
+        self._hands.append(hand)
         self._count += 1
         self._drop_read()
 

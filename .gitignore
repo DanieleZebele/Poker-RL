@@ -16,3 +16,5 @@ equity_evaluator/attn-l-lat512_h512_b4_l4_h8.pt
 # real hands (18 GB) and papers: shared volume only
 dataset_real_hands/
 *.pdf
+vision_data/suspect/
+vision_data/showdown/

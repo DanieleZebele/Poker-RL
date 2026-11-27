@@ -211,6 +211,13 @@ def next_action(state: SpotState, view: TableView, my_seat: int | None = None) -
         # Only the stack is evidence here: the cards are mucked or the table cleared, and a
         # player still shown holding cards in a picture of a hand that just jumped to the
         # next proves nothing about the decisions it skipped.
+        needed = {Street.FLOP: 3, Street.TURN: 4, Street.RIVER: 5}.get(state.street, 0)
+        if view.board_cards is not None and view.board_cards < needed:
+            # The last picture of the hand never showed this street's cards: the engine moved
+            # on because the street before it closed, and nothing says the hand got further than
+            # that (it ended, or the screen jumped). An unchanged stack proves no check here:
+            # taken as one, every street not dealt became a round of checks that never was.
+            return None, f"fine mano: il board non era arrivato al {state.street.name.lower()}"
         stack = view.stacks.get(seat)
         if stack is None:
             return None, f"fine mano: stack del posto {seat} non letto"

@@ -403,6 +403,25 @@ def test_the_models_are_shown_the_statistics_the_spot_was_given_and_the_replay_r
     assert replay(Spot(num_players=3, starting_stack=200)).observation.seat_stats == {}
 
 
+def test_the_models_are_shown_the_memory_the_spot_was_given_and_the_replay_records_nothing():
+    from pokerlab.rl.belief_inputs import MemoryTracker, memory_hand_from_actions
+
+    tracker = MemoryTracker()
+    ids = {0: "chair0#0", 1: "chair1#0", 2: "chair2#0"}
+    played = replay(Spot(num_players=3, starting_stack=200, script=[Action(ActionType.RAISE, 6)]))
+    tracker.record_memory_hand(memory_hand_from_actions(
+        played.records, [0, 1, 2], 0, 2, ids, {1: -3.0},
+    ))
+    assert tracker.hands == 1
+
+    state = replay(Spot(num_players=3, starting_stack=200, memory=tracker, memory_ids=ids))
+    view = state.observation.seat_memory
+    assert view is not None and view.hands == 1 and view.player_ids == ids
+    # the hand replayed to ask the question is not recorded
+    assert tracker.hands == 1
+    assert replay(Spot(num_players=3, starting_stack=200)).observation.seat_memory is None
+
+
 def test_a_replay_reports_the_blinds_and_the_scripted_actions_but_not_the_ones_that_finish_the_hand():
     raised = Action(ActionType.RAISE, 6)
     spot = Spot(num_players=3, starting_stack=200, script=[raised])
@@ -625,3 +644,38 @@ def test_each_bet_is_a_number_on_the_felt_in_front_of_its_chair(app):
     finally:
         frame.destroy()
         gc.collect()
+
+
+def test_a_version_5_model_is_asked_again_with_the_memory_cleared():
+    torch = pytest.importorskip("torch")
+    from pokerlab.gui.spot import advise
+    from pokerlab.rl.belief_inputs import MemoryTracker
+
+    asked = []
+
+    class Stub:
+        feature_version = 5
+        feature_stack_bb = 100.0
+
+        def to(self, device):
+            return self
+
+        def belief_reader(self, device):
+            def read(observation, big_blind):
+                asked.append(observation.seat_memory is not None)
+                return {}
+            return read
+
+        def __call__(self, features, mask):
+            return torch.zeros(1, mask.shape[1]), torch.zeros(1)
+
+    ids = {0: "a", 1: "b", 2: "c"}
+    with_memory = replay(Spot(num_players=3, starting_stack=200, memory=MemoryTracker(), memory_ids=ids))
+    without = replay(Spot(num_players=3, starting_stack=200))
+
+    [item] = advise(with_memory.observation, with_memory.legal_actions, [("m", 2000.0, Stub())], big_blind=2)
+    assert asked == [True, False] and item.unseen is not None
+
+    asked.clear()
+    [item] = advise(without.observation, without.legal_actions, [("m", 2000.0, Stub())], big_blind=2)
+    assert asked == [False] and item.unseen is None

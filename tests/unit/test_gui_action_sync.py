@@ -289,9 +289,10 @@ def test_without_a_showdown_or_a_stack_the_river_call_is_not_invented():
 # --- the hand is over (`TableView.hand_over`): the stacks decide what is still pending.
 # After the limps everyone has 198 behind; the SB's river bet of 6 leaves it 192.
 
-def _over(**stacks):
+def _over(board_cards=5, **stacks):
+    """The last picture of a hand that reached the river (`board_cards`), seen at the next deal."""
     return TableView(
-        bets={0: 0, 1: 0, 2: 0}, out={0, 1, 2}, board_cards=0, hand_over=True,
+        bets={0: 0, 1: 0, 2: 0}, out={0, 1, 2}, board_cards=board_cards, hand_over=True,
         stacks={int(seat[1:]): chips for seat, chips in stacks.items()},
     )
 
@@ -324,3 +325,19 @@ def test_at_the_next_hand_a_river_nobody_bet_was_checked_down():
     spot, result = sync_actions(spot, _over(s0=198, s1=198, s2=204))
     assert [a.action_type for _, a in result.actions] == [ActionType.CHECK] * 3
     assert replay(spot).finished
+
+
+def test_at_the_next_hand_streets_the_board_never_reached_are_not_checked_down():
+    """Limped round to the big blind, and the screen is at the next deal with a last picture that had no
+    flop: the BB's preflop check is read off the unchanged stack, but flop, turn and river are not
+    played out as nine checks that never happened."""
+    call = Action(ActionType.CALL)
+    spot = Spot(num_players=3, my_seat=0, script=[call, call])
+    spot, result = sync_actions(spot, _over(board_cards=0, s0=198, s1=198, s2=198))
+    assert result.actions == [(2, Action(ActionType.CHECK))]
+    assert "board" in result.note and replay(spot).street.name == "FLOP"
+    # the same hand with a flop in the last picture: that street is read, the next is not
+    spot, result = sync_actions(Spot(num_players=3, my_seat=0, script=[call, call]),
+                                _over(board_cards=3, s0=198, s1=198, s2=198))
+    assert [a.action_type for _, a in result.actions] == [ActionType.CHECK] * 4
+    assert replay(spot).street.name == "TURN"

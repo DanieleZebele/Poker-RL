@@ -186,7 +186,9 @@ def test_the_reader_reads_both_zones_and_refuses_a_card_in_both(monkeypatch, tmp
     got = reader.read()
     assert got.hole == ["Kd", "Ah"] and got.board == ["Qc", "As", "Kh"] and not got.problems
 
-    screen[Region(0, 200, 170, 98)] = crop(["Kh", "Ah"], 170, 98, 80)  # Kh in both
+    # Kh in both. A different hand altogether: one sharing a card with the last would be read as
+    # that hand misread, and the vote would keep the one seen before.
+    screen[Region(0, 200, 170, 98)] = crop(["Kh", "Qc"], 170, 98, 80)
     got = reader.read()
     assert got.hole is None and got.board is None and "stessa carta" in got.problems[0]
 
@@ -478,6 +480,37 @@ def test_cards_turned_face_up_close_the_hand_and_say_showdown(app):
         assert frame.script[-1].action_type is ActionType.CALL and frame.state.finished
         log = frame.log.get("1.0", "end")
         assert "Showdown:" in log and "(UTG)" in log.split("Showdown:")[1] and "(BB)" in log.split("Showdown:")[1]
+    finally:
+        frame.destroy()
+        gc.collect()
+
+
+def test_the_cards_read_at_a_showdown_are_written_in_the_actions_box(app):
+    """The same hand: once the opponents' cards are read they stand beside the player."""
+    from pokerlab.gui.spot_view import SpotFrame
+
+    frame = SpotFrame(app)
+    frame._consult = lambda state, spot: None
+    out = {0, 1, 4, 5}
+    board = ["Ks", "8d", "3h", "2c", "9h"]
+    try:
+        frame.apply_reading(full_reading(_bets(), board=[]))
+        frame.apply_reading(full_reading(_bets(s3=3.0), out=out, board=[]))
+        frame.apply_reading(full_reading(_bets(s3=3.0, s2=3.0), out=out, board=[]))
+        cleared = _bets(s1=0.0, s2=0.0)
+        for cards in (3, 4, 5):
+            frame.apply_reading(full_reading(cleared, out=out, board=board[:cards]))
+        frame.apply_reading(full_reading(_bets(s1=0.0, s2=2.0), out=out, board=board))
+        showdown = full_reading(cleared, out=out, board=board)
+        showdown.shown = {2, 3}
+        frame.apply_reading(showdown)
+        assert "[" not in frame.log.get("1.0", "end").split("Showdown:")[1]  # nothing read yet
+        read = full_reading(cleared, out=out, board=board)
+        read.shown = {2, 3}
+        read.shown_cards = {3: ["Ac", "Ah"], 2: ["Kc", "5s"]}
+        frame.apply_reading(read)  # nothing else changed: the cards alone redraw the box
+        line = frame.log.get("1.0", "end").split("Showdown:")[1]
+        assert "(UTG) [Ac Ah]" in line and "(BB) [Kc 5s]" in line
     finally:
         frame.destroy()
         gc.collect()
@@ -1158,3 +1191,164 @@ def test_a_three_seat_client_has_zones_and_chairs_of_its_own(app, tmp_path):
     finally:
         frame.destroy()
         gc.collect()
+
+
+def test_a_hand_is_read_as_the_card_seen_most_often_not_as_the_last_misread():
+    from pokerlab.gui.screen_reader import CardVoter
+
+    voter = CardVoter()
+    reads = [["Ad", "9s"], ["Ad", "9s"], ["Ad", "Qs"], ["Ad", "Qs"], ["Ad", "9s"], ["Ad", "Qs"], ["Ad", "9s"]]
+    assert [voter.hole(read) for read in reads][-1] == ["Ad", "9s"]
+    # a misread streak shorter than the majority never shows
+    voter = CardVoter()
+    assert [voter.hole(r) for r in ([["Ad", "9s"]] * 3 + [["Ad", "Qs"]] * 2)][-1] == ["Ad", "9s"]
+
+
+def test_a_new_hand_starts_a_new_vote():
+    from pokerlab.gui.screen_reader import CardVoter
+
+    voter = CardVoter()
+    for _ in range(5):
+        voter.hole(["Ad", "9s"])
+    assert voter.hole(["Kc", "2h"]) == ["Kc", "2h"]  # no card, no suit in common
+    assert voter.hole([]) == []
+    assert voter.hole(["Ad", "9s"]) == ["Ad", "9s"]
+    voter.new_hand()  # the button moved: even a hand sharing a card starts afresh
+    assert voter.hole(["Ad", "Th"]) == ["Ad", "Th"]
+
+
+def test_the_board_is_voted_card_by_card_and_a_shorter_board_is_a_new_hand():
+    from pokerlab.gui.screen_reader import CardVoter
+
+    voter = CardVoter()
+    voter.board(["Ks", "2h", "9h"])
+    voter.board(["Ks", "2h", "9h"])
+    assert voter.board(["Ks", "2h", "Qh"]) == ["Ks", "2h", "9h"]
+    assert voter.board(["Ks", "2h", "9h", "Kh"]) == ["Ks", "2h", "9h", "Kh"]
+    assert voter.board(["3c", "4d", "5s"]) == ["3c", "4d", "5s"]
+
+
+def test_opponents_cards_at_a_showdown_are_saved_a_few_frames_a_seat_and_hand(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from pokerlab.gui import screen_reader
+    from pokerlab.vision import recognize
+
+    monkeypatch.setattr(recognize, "load_dataset", lambda folder=None: [])
+    reader = screen_reader.ScreenReader(crops_dir=tmp_path / "crops")
+    frame = np.full((60, 90, 3), 120, np.uint8)
+    seats = {seat: (f"player_6_{seat}", frame) for seat in range(6)}
+    full = ScreenReading(hole=["Ad", "9s"], board=["Ks", "2h", "9h", "Kh", "Ac"], shown={0, 3})
+    monkeypatch.setattr(screen_reader, "SHOWDOWN_FRAME_GAP_SECONDS", 0.0)
+
+    for _ in range(5):
+        reader._save_showdown(seats, full)
+    saved = sorted((tmp_path / "showdown").glob("*.png"))
+    assert len(saved) == screen_reader.SHOWDOWN_FRAMES_PER_SEAT  # seat 3 only: yours is not kept
+    assert all("seat3" in path.name and "unread" in path.name for path in saved)
+
+    # no showdown without the whole board; another hand is saved again
+    reader._save_showdown(seats, ScreenReading(hole=["Ad", "9s"], board=["Ks", "2h", "9h"], shown={3}))
+    assert len(list((tmp_path / "showdown").glob("*.png"))) == screen_reader.SHOWDOWN_FRAMES_PER_SEAT
+    reader._save_showdown(seats, ScreenReading(hole=["Qd", "9c"], board=["Ks", "2h", "9h", "Kh", "Ac"], shown={3}))
+    assert len(list((tmp_path / "showdown").glob("*.png"))) == screen_reader.SHOWDOWN_FRAMES_PER_SEAT + 1
+
+
+def test_the_cards_read_at_a_showdown_reach_the_memory_as_a_shown_hand(app):
+    """A hand ended at a showdown whose cards were read: the memory is given those two cards and the
+    board for the player, and everyone else stays a muck (not shown)."""
+    from pokerlab.gui.spot_view import SpotFrame
+
+    frame = SpotFrame(app)
+    try:
+        chair = chair_of_client(3)
+        frame.layout.add(chair)
+        frame._showdown_cards = {chair: ["Ac", "Ah"]}
+        frame._showdown_board = ["Ks", "8d", "3h", "2c", "9h"]
+        seat = frame.layout.seat_of(chair)
+        shown = frame._shown_hands()
+        assert list(shown) == [seat] and len(shown[seat]) == 2
+        frame._showdown_board = []
+        assert frame._shown_hands() == {}  # no board, no shown hand: the memory reads a board with it
+    finally:
+        frame.destroy()
+        gc.collect()
+
+
+def test_a_showdown_reading_is_trusted_only_when_settled_and_possible(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from types import SimpleNamespace
+
+    from pokerlab.gui import screen_reader
+    from pokerlab.vision import recognize
+
+    monkeypatch.setattr(recognize, "load_dataset", lambda folder=None: [])
+    reader = screen_reader.ScreenReader(crops_dir=tmp_path / "crops")
+    frame = np.full((60, 90, 3), 120, np.uint8)
+    seats = {seat: (f"player_6_{seat}", frame) for seat in range(6)}
+    queue = []
+
+    def fake(cards, score=0.9):
+        return [SimpleNamespace(card=card, rank_score=score) for card in cards]
+
+    _next = lambda image: fake(queue.pop(0)) if queue else []
+    reader._recognizer = SimpleNamespace(recognize=lambda image, zone: _next(image), recognize_shown_hand=_next)
+    reader._get_recognizer = lambda: reader._recognizer
+    monkeypatch.setattr(screen_reader, "SHOWDOWN_FRAME_GAP_SECONDS", 99.0)
+    board = ["Ks", "2h", "9h", "Kh", "Ac"]
+
+    def reading():
+        return ScreenReading(hole=["Qd", "Jc"], board=board, shown={3})
+
+    queue[:] = [["Ad", "9s"]]
+    got = reading(); reader._save_showdown(seats, got)
+    assert got.shown_cards == {}  # one reading is not settled
+    queue[:] = [["Ad", "9s"], ["Ad", "9s"]]
+    for _ in range(2):
+        got = reading(); reader._save_showdown(seats, got)
+    assert got.shown_cards == {3: ["Ad", "9s"]}
+    # a stray misreading does not move the vote, and is kept as a suspect
+    queue[:] = [["Ad", "Qs"]]
+    got = reading(); reader._save_showdown(seats, got)
+    assert got.shown_cards == {3: ["Ad", "9s"]}
+    assert any("showdown" in path.name for path in (tmp_path / "suspect").glob("*.png"))
+
+    # an impossible hand (a card of the board) is not used
+    reader = screen_reader.ScreenReader(crops_dir=tmp_path / "crops2")
+    reader._recognizer = SimpleNamespace(recognize=lambda image, zone: fake(["Ks", "9s"]), recognize_shown_hand=lambda image: fake(["Ks", "9s"]))
+    reader._get_recognizer = lambda: reader._recognizer
+    for _ in range(4):
+        got = reading(); reader._save_showdown(seats, got)
+    assert got.shown_cards == {}
+    assert any("conflict" in path.name for path in (tmp_path / "suspect").glob("*.png")) or any(
+        "conflict" in path.name for path in (tmp_path / "crops2").parent.glob("**/suspect/*.png")
+    )
+
+
+def test_a_hand_whose_ranks_are_hidden_is_not_read(monkeypatch, tmp_path):
+    """A popup of the client over the cards leaves nothing to read; the best match of a few stray
+    pixels (score 0.5-0.67) is not a card. The reading is refused and kept as a suspect."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from types import SimpleNamespace
+
+    from pokerlab.gui import screen_reader
+    from pokerlab.vision import capture, recognize
+    from pokerlab.vision.regions import HOLE_CARDS, Region, RegionConfig
+
+    regions = RegionConfig()
+    regions.set(HOLE_CARDS, Region(0, 200, 170, 98))
+    frame = np.full((98, 170, 3), 90, np.uint8)
+    monkeypatch.setattr(screen_reader, "load_regions", lambda: regions)
+    monkeypatch.setattr(recognize, "load_dataset", lambda folder=None: [])
+    monkeypatch.setattr(capture, "grab_regions", lambda zones: [frame for _ in zones])
+    reader = screen_reader.ScreenReader(crops_dir=tmp_path / "crops")
+    weak = [SimpleNamespace(card="9d", rank_score=0.5), SimpleNamespace(card="Tc", rank_score=0.67)]
+    reader._get_recognizer = lambda: SimpleNamespace(recognize=lambda image, zone: weak)
+
+    got = reader.read()
+    assert got.hole is None and "poco leggibile" in " ".join(got.problems)
+    assert any("uncertain" in path.name for path in (tmp_path / "suspect").glob("*.png"))
+    reader.read()  # again at once: no second frame for the same obstruction
+    assert len(list((tmp_path / "suspect").glob("*.png"))) == 1

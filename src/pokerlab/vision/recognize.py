@@ -66,6 +66,7 @@ MIN_BLOB_AREA = 8
 # The rank glyph starts in the left part of its slice (measured: x 0-12 of
 # 80-97 px); anything starting further right is a pip or something drawn over.
 RANK_MAX_LEFT = 0.4
+MIN_RANK_HEIGHT_SHARE = 0.4
 
 # The suit is the colour of the card's background (the symbols on it are white):
 # spades black, diamonds blue, clubs bright green, hearts red. OpenCV HSV, H in
@@ -86,11 +87,36 @@ SUIT_RULES = (
 )
 
 
-def split_slots(image: np.ndarray, zone: str) -> list[np.ndarray]:
-    """The crop cut into vertical slices, one per card position (`SLOT_EDGES`)."""
+def split_slots(image: np.ndarray, zone: str, hand_cut: float | None = None) -> list[np.ndarray]:
+    """The crop cut into vertical slices, one per card position (`SLOT_EDGES`); a hand can be cut
+    at `hand_cut`, a fraction of the width, instead (`find_hand_cut`)."""
     width = image.shape[1]
-    edges = (0.0, *SLOT_EDGES[zone])
+    edges = (0.0, *SLOT_EDGES[zone]) if hand_cut is None or zone != HOLE_CARDS else (0.0, hand_cut, 1.0)
     return [image[:, round(a * width):round(b * width)] for a, b in pairwise(edges)]
+
+
+def find_hand_cut(image: np.ndarray) -> float | None:
+    """Where to cut a two-card crop whose cards do not sit where your own hand's do (an
+    opponent's at a showdown: the box is laid out by the seat, the cards sit left or right in
+    it): midway between the left rank glyph and the next one at about its height, as a fraction
+    of the width. None if there are not two such glyphs (the fixed cut then applies)."""
+    count, _, stats, _ = cv2.connectedComponentsWithStats(white_mask(image).astype(np.uint8), connectivity=8)
+    height = image.shape[0]
+    blobs = sorted(
+        (tuple(int(v) for v in stats[i][:4]) for i in range(1, count)
+         if stats[i][4] >= MIN_BLOB_AREA and stats[i][3] >= 0.12 * height and stats[i][1] < 0.5 * height),
+        key=lambda b: b[0],
+    )
+    if len(blobs) < 2:
+        return None
+    left = blobs[0]
+    for blob in blobs[1:]:
+        gap = blob[0] - (left[0] + left[2])
+        if abs(blob[1] - left[1]) <= 0.15 * height and gap >= 0.04 * image.shape[1]:
+            return (left[0] + left[2] + blob[0]) / 2 / image.shape[1]
+        if gap < 0.04 * image.shape[1]:
+            left = (left[0], min(left[1], blob[1]), blob[0] + blob[2] - left[0], max(left[3], blob[3]))  # a ten's two digits
+    return None
 
 
 def white_mask(image: np.ndarray) -> np.ndarray:
@@ -117,6 +143,10 @@ def rank_glyph_box(mask: np.ndarray) -> tuple[int, int, int, int] | None:
     left = [b for b in blobs if b[0] < RANK_MAX_LEFT * mask.shape[1]]
     if not left:
         return None
+    # A fleck of white above the glyph (11 px at a showdown) is the topmost blob and was taken for
+    # the rank: the rank is never much shorter than the tallest blob on its side.
+    tallest = max(b[3] for b in left)
+    left = [b for b in left if b[3] >= MIN_RANK_HEIGHT_SHARE * tallest]
     x0, y0, w, h = min(left, key=lambda b: b[1])
     x1, y1 = x0 + w, y0 + h
     gap = max(2, h // 4)
@@ -166,6 +196,9 @@ class SlotReading:
 
     glyph: np.ndarray
     colour: np.ndarray
+    # The glyph's own pixels (cut to its box), kept to match a glyph that something covers
+    # the bottom of (`CardRecognizer.match(covered=)`).
+    mask: np.ndarray | None = None
 
 
 def read_slot(slot: np.ndarray) -> SlotReading | None:
@@ -176,7 +209,8 @@ def read_slot(slot: np.ndarray) -> SlotReading | None:
     box = rank_glyph_box(mask)
     if box is None:
         return None
-    return SlotReading(normalise_glyph(mask, box), suit_colour(slot, mask, box))
+    x, y, w, h = box
+    return SlotReading(normalise_glyph(mask, box), suit_colour(slot, mask, box), mask[y:y + h, x:x + w].copy())
 
 
 @dataclass
@@ -220,29 +254,90 @@ class CardRecognizer:
             raise ValueError("servono esempi etichettati per riconoscere le carte")
         self.examples = examples
         self._glyphs = np.stack([e.reading.glyph for e in examples])
+        self._covered: dict[int, np.ndarray] = {}
 
-    def match(self, reading: SlotReading) -> Match:
-        scores = self._glyphs @ reading.glyph
+    def match(self, reading: SlotReading, covered: float | None = None) -> Match:
+        """`covered`: the share of the glyph's height that shows, when something (the client's
+        action button) lies over its bottom; the glyph is then compared with the same top part
+        of every example, not with the whole of them."""
+        glyphs = self._glyphs if covered is None else self._top_glyphs(covered)
+        scores = glyphs @ reading.glyph
         best_rank = int(np.argmax(scores))
         suit = classify_suit(reading.colour) or "?"
         return Match(self.examples[best_rank].rank + suit, float(scores[best_rank]), colour_hsv(reading.colour))
 
-    def recognize(self, image: np.ndarray, zone: str) -> list[Match]:
+    def recognize_shown_hand(self, image: np.ndarray) -> list[Match]:
+        """A hand turned face up by an opponent: the cards do not sit where your own do, and a
+        fixed cut through a rank leaves a sliver that still matches some glyph at 0.7. So the
+        hand is read with the fixed cut and with a cut found from the two rank glyphs
+        (`find_hand_cut`), and the reading whose weakest card scores higher is kept (two cards
+        and no unread suit, or it is worth nothing)."""
+        def weakest(matches: list[Match]) -> float:
+            if len(matches) != 2 or any(m.card.endswith("?") for m in matches):
+                return -1.0
+            return min(m.rank_score for m in matches)
+
+        best = self.recognize(image, HOLE_CARDS)
+        cut = find_hand_cut(image)
+        if cut is not None:
+            other = self.recognize(image, HOLE_CARDS, cut)
+            if weakest(other) > weakest(best):
+                return other
+        return best
+
+    def _top_glyphs(self, share: float) -> np.ndarray:
+        """Every example cut to its top `share` of rows and normalised as a live glyph is, in a
+        cache by the share in steps of 5%."""
+        key = round(share * 20)
+        if key not in self._covered:
+            vectors = []
+            for example in self.examples:
+                mask = example.reading.mask
+                if mask is None:
+                    vectors.append(example.reading.glyph)
+                    continue
+                top = mask[: max(3, round(mask.shape[0] * key / 20))]
+                x, y, w, h = cv2.boundingRect(top.astype(np.uint8))
+                vectors.append(normalise_glyph(top, (x, y, w, h)) if w and h else example.reading.glyph)
+            self._covered[key] = np.stack(vectors)
+        return self._covered[key]
+
+    def recognize(self, image: np.ndarray, zone: str, hand_cut: float | None = None) -> list[Match]:
         """The cards in a crop, left to right, empty slots left out.
 
         Hole cards are two or none: one readable half alone means the hand is
         not really on screen (mid-animation, say), so it reads as none."""
         matches = []
-        for slot in split_slots(image, zone):
+        readings = []
+        for slot in split_slots(image, zone, hand_cut):
             reading = read_slot(slot)
             if reading is None:
                 if zone == BOARD:
                     break  # the board fills left to right: nothing after a gap
                 continue
-            matches.append(self.match(reading))
+            readings.append(reading)
+        for index, reading in enumerate(readings):
+            matches.append(self.match(reading, _covered_share(readings, index, zone)))
         if zone == HOLE_CARDS and len(matches) != 2:
             return []
         return matches
+
+
+# Both ranks of a hand are the same height (right/left 0.94-1.03 on the labelled crops); a glyph
+# under this share of the left one has had its bottom covered by the action button.
+COVERED_BELOW = 0.85
+
+
+def _covered_share(readings: list[SlotReading], index: int, zone: str) -> float | None:
+    """How much of its height the glyph at `index` shows if it is covered, else None. Only the
+    hand has a reference (its left card, which the button does not reach)."""
+    if zone != HOLE_CARDS or index == 0 or len(readings) != 2:
+        return None
+    reference, own = readings[0].mask, readings[index].mask
+    if reference is None or own is None:
+        return None
+    share = own.shape[0] / reference.shape[0]
+    return share if share < COVERED_BELOW else None
 
 
 def examples_from_crop(image: np.ndarray, zone: str, cards: list[str], source: str) -> list[Example]:

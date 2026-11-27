@@ -12,6 +12,7 @@ rather than half-applied -- the screen then keeps what it had.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,11 +64,114 @@ class ScreenReading:
     # The client seats showing their cards face up (a showdown); None when no player
     # zone is set.
     shown: set[int] | None = None
+    # The cards read on the client seats showing theirs face up at a showdown (never your own
+    # seat, whose hand is `hole`); a seat whose cards could not be read with confidence is missing.
+    shown_cards: dict[int, list[str]] | None = None
     problems: list[str] = field(default_factory=list)
 
 
 class VisionNotAvailable(Exception):
     """The vision extra is missing: reading the screen cannot work at all."""
+
+
+# How many recent readings of a hand the vote looks at (the screen is read every 0.5 s).
+VOTE_WINDOW = 12
+# A card read with a rank score under this is not trusted: something lies over it (a client
+# popup hid the ranks and read 0.5 and 0.67; correct reads are 0.91-1.0, a rank half covered by
+# the action button 0.86). The reading is dropped and the screen keeps what it had.
+MIN_RANK_SCORE = 0.75
+UNCERTAIN_SUSPECT_GAP_SECONDS = 5.0
+# Frames kept of readings the vote overruled, per run of the screen reader.
+MAX_SUSPECTS = 300
+# Showdown frames of an opponent's face-up cards, kept for a reader of them to be built from:
+# per seat and hand (the cards turn over with an animation, so a few frames), and per run.
+SHOWDOWN_FRAMES_PER_SEAT = 3
+SHOWDOWN_FRAME_GAP_SECONDS = 0.8
+MAX_SHOWDOWN_FRAMES = 600
+# A try at reading them with the hand's recogniser is named in the file only above this score.
+SHOWDOWN_READ_SCORE = 0.7
+# What a showdown hand needs to be trusted (and so used by the spot's memory of the players):
+# this many readings of the seat, this share of them agreeing, and cards that can all be there.
+SHOWDOWN_MIN_READS = 3
+SHOWDOWN_MIN_AGREEMENT = 0.75
+# A seat face up whose cards cannot be read this many readings in a row is kept as a suspect.
+SHOWDOWN_UNREAD_READINGS = 4
+
+
+@dataclass
+class ShowdownRead:
+    """An opponent's face-up cards at a showdown: the vote, the frame's own reading, and whether
+    the vote is settled enough to use."""
+
+    cards: list[str]
+    raw: list[str]
+    trusted: bool
+
+
+class CardVoter:
+    """One hand's cards by plurality over its recent readings.
+
+    A single frame misreads a rank now and then (Q for 9, J for 7, A for 6) and the wrong value can
+    stay for a few readings while the real one is the majority of the hand's. The cards of a hand
+    do not change, so what is reported is the value seen most often since the hand began; on a tie
+    the earlier one stays. A new hand is a reading sharing no card with the last one, or the
+    button moving (`new_hand()`), and starts a fresh vote; an empty reading ends the vote too
+    (folded, or between hands). The board is voted card by card: a card never changes once dealt.
+    """
+
+    def __init__(self, window: int = VOTE_WINDOW) -> None:
+        self.window = window
+        self._hole: list[tuple[str, ...]] = []
+        self._board: list[tuple[str, ...]] = []
+
+    def new_hand(self) -> None:
+        self._hole.clear()
+        self._board.clear()
+
+    def support(self) -> tuple[int, int]:
+        """(readings agreeing with the hole cards' vote, readings in it): how settled it is."""
+        if not self._hole:
+            return 0, 0
+        winner = self._plurality(self._hole)
+        return sum(read == winner for read in self._hole), len(self._hole)
+
+    def hole(self, cards: list[str]) -> list[str]:
+        """The vote including `cards`, a reading of two cards (or none)."""
+        if not cards:
+            self.new_hand()
+            return cards
+        if self._hole and not set(cards) & set(self._hole[-1]) and not self._same_suits(cards):
+            self.new_hand()
+        self._hole.append(tuple(cards))
+        del self._hole[: -self.window]
+        return list(self._plurality(self._hole))
+
+    def board(self, cards: list[str]) -> list[str]:
+        """The board's vote including `cards`: a board that got shorter is a new hand."""
+        if not cards:
+            self._board.clear()
+            return cards
+        if self._board and len(cards) < len(self._board[-1]):
+            self._board.clear()
+        self._board.append(tuple(cards))
+        del self._board[: -self.window]
+        return [
+            self._plurality([read[i : i + 1] for read in self._board if len(read) > i])[0]
+            for i in range(len(cards))
+        ]
+
+    def _same_suits(self, cards: list[str]) -> bool:
+        """Both ranks misread at once (9h Qs read as Th 8s) leaves the suits, which a fixed colour
+        rule reads reliably: the same suits in the same places are the same hand."""
+        return all(a[1] == b[1] for a, b in zip(self._hole[-1], cards, strict=True))
+
+    @staticmethod
+    def _plurality(reads: list[tuple[str, ...]]) -> tuple[str, ...]:
+        counts: dict[tuple[str, ...], int] = {}
+        for read in reads:
+            counts[read] = counts.get(read, 0) + 1
+        best = max(counts.values())
+        return next(read for read in reads if counts[read] == best)  # the earliest of the leaders
 
 
 class ScreenReader:
@@ -93,6 +197,140 @@ class ScreenReader:
         self._amount_crop_count = -1
         self._turn_reader = None
         self._turn_crop_count = -1
+        self._voter = CardVoter()
+        self._voted_dealer: int | None = None
+        self._suspects_saved = 0
+        self._uncertain_at = float("-inf")
+        self._showdown_frames: dict[tuple, tuple[int, float]] = {}  # (hand, seat) -> (saved, last time)
+        self._showdown_saved = 0
+        self._showdown_voters: dict[int, CardVoter] = {}
+        self._showdown_unread: dict[int, int] = {}
+        self._showdown_flagged: set[tuple] = set()
+
+    def _save_showdown(self, seats: dict, reading: ScreenReading) -> None:
+        """Keep the player-zone frame of every opponent showing cards face up at a showdown
+        (`vision_data/showdown/`), with a try at reading them as a hand: the examples to build
+        a reader of opponents' cards from, which the reading of your own hand does not cover (a
+        smaller layout, the avatar and name around it). Only with the whole board out, as the
+        spot screen takes a showdown, and never for your own seat."""
+        if not reading.shown or not reading.board or len(reading.board) != 5:
+            self._showdown_voters.clear()  # no showdown: the next one is another hand's
+            self._showdown_unread.clear()
+            self._showdown_flagged.clear()
+            return
+        hand = (tuple(reading.hole or ()), tuple(reading.board))
+        now = time.monotonic()
+        stable: dict[int, list[str]] = {}
+        raw_read: dict[int, str] = {}
+        for seat in sorted(reading.shown):
+            if seat == 0 or seat not in seats:
+                continue
+            found = self._read_showdown_cards(seats[seat][1], seat)
+            if found is not None:
+                raw_read[seat] = "".join(found.raw)
+                if found.trusted:
+                    stable[seat] = found.cards
+        # Cards that cannot all be on the table (one twice among the opponents, your hand and the
+        # board) mean a misreading: none of the seats involved is used.
+        clashes = self._clashing_seats(stable, reading)
+        for seat in clashes:
+            self._flag_once(("conflict", hand, seat), seats[seat][1], ["".join(stable[seat])], ["conflict"])
+            del stable[seat]
+        reading.shown_cards = stable
+        for seat in sorted(reading.shown):
+            if seat == 0 or seat not in seats:
+                continue
+            found = stable.get(seat)
+            if self._showdown_saved >= MAX_SHOWDOWN_FRAMES:
+                continue
+            saved, last = self._showdown_frames.get((hand, seat), (0, 0.0))
+            if saved >= SHOWDOWN_FRAMES_PER_SEAT or now - last < SHOWDOWN_FRAME_GAP_SECONDS:
+                continue
+            try:
+                from pokerlab.vision.capture import save_png
+
+                frame = seats[seat][1]
+                folder = self.crops_dir.parent / "showdown"
+                tried = "read-" + "".join(found) if found else (
+                    "read-" + raw_read[seat] + "-unsure" if seat in raw_read else "unread"
+                )
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                save_png(frame, folder / (
+                    f"{stamp}-{self.players}p-seat{seat}-{saved}-hand-{''.join(reading.hole or ())}-board-{''.join(reading.board)}-{tried}.png"
+                ))
+            except Exception:  # noqa: BLE001 - a diagnostic must never break the reading
+                self._showdown_saved = MAX_SHOWDOWN_FRAMES
+                return
+            self._showdown_frames[(hand, seat)] = (saved + 1, now)
+            self._showdown_saved += 1
+
+    def _read_showdown_cards(self, frame, seat: int):
+        """What the hand's recogniser makes of an opponent's face-up cards (the same two-card
+        layout, a little smaller: scores of 0.73-0.90 against 0.94-1.0 for your own), voted
+        over the showdown's readings like your own hand. `None` if it does not read two cards
+        with confidence; a `ShowdownRead` otherwise, `trusted` once the vote has enough
+        readings and agreement. Frames the vote overruled, and seats that stay unreadable while
+        face up, go to `vision_data/suspect/`."""
+        recognizer = self._get_recognizer()
+        if recognizer is None:
+            return None
+        try:
+            found = recognizer.recognize_shown_hand(frame)
+        except Exception:  # noqa: BLE001
+            found = []
+        if len(found) != 2 or any(m.rank_score < SHOWDOWN_READ_SCORE or m.card.endswith("?") for m in found):
+            misses = self._showdown_unread.get(seat, 0) + 1
+            self._showdown_unread[seat] = misses
+            if misses == SHOWDOWN_UNREAD_READINGS:
+                self._flag_once(("unread", seat), frame, ["unread"], ["unread"])
+            return None
+        self._showdown_unread[seat] = 0
+        raw = [m.card for m in found]
+        voter = self._showdown_voters.setdefault(seat, CardVoter())
+        voted = voter.hole(raw)
+        if voted != raw:
+            self._flag_once(("vote", seat, tuple(raw)), frame, raw, voted)
+        agree, total = voter.support()
+        trusted = total >= SHOWDOWN_MIN_READS and agree / total >= SHOWDOWN_MIN_AGREEMENT
+        return ShowdownRead(voted, raw, trusted)
+
+    def _flag_once(self, key: tuple, frame, read: list[str], voted: list[str]) -> None:
+        """A showdown suspect, saved once per kind and seat (and hand, for a clash)."""
+        if key not in self._showdown_flagged:
+            self._showdown_flagged.add(key)
+            self._save_suspect(frame, "showdown", read, voted)
+
+    @staticmethod
+    def _clashing_seats(stable: dict[int, list[str]], reading: ScreenReading) -> set[int]:
+        """The seats holding a card another seat, your hand or the board also has."""
+        seen: dict[str, int] = {card: -1 for card in [*(reading.hole or ()), *(reading.board or ())]}
+        clashes: set[int] = set()
+        for seat, cards in sorted(stable.items()):
+            for card in cards:
+                if card in seen:
+                    clashes.add(seat)
+                    if seen[card] >= 0:
+                        clashes.add(seen[card])
+                else:
+                    seen[card] = seat
+        return clashes
+
+    def _save_suspect(self, frame, zone: str, read: list[str], voted: list[str]) -> None:
+        """Keep the frame whose reading the vote overruled (`vision_data/suspect/`, named with
+        what was read and what the vote said), at most `MAX_SUSPECTS` a run: these are the
+        misreads in the wild, the examples to label and learn from (or to train a detector on)."""
+        if self._suspects_saved >= MAX_SUSPECTS:
+            return
+        try:
+            from pokerlab.vision.capture import save_png
+
+            folder = self.crops_dir.parent / "suspect"
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            save_png(frame, folder / f"{zone}-{stamp}-{self._suspects_saved:03d}-read-{''.join(read)}-vote-{''.join(voted)}.png")
+            self._suspects_saved += 1
+        except Exception:  # noqa: BLE001 - a diagnostic must never break the reading
+            self._suspects_saved = MAX_SUSPECTS
 
     def _get_recognizer(self):
         """The recogniser, rebuilt whenever the number of saved crops changes,
@@ -129,8 +367,12 @@ class ScreenReader:
         except Exception as exc:  # noqa: BLE001 - a screen grab can fail in many ways
             reading.problems.append(f"cattura non riuscita: {exc}")
             return reading
-        self._read_cards(frames, reading)
         self._read_dealer(frames, reading)
+        if reading.dealer is not None and reading.dealer != self._voted_dealer:
+            self._voter.new_hand()  # the button moved: a new hand, whatever its cards
+        if reading.dealer is not None:
+            self._voted_dealer = reading.dealer
+        self._read_cards(frames, reading)
         self._read_seats(frames, reading)
         self._read_amounts(frames, reading)
         if reading.seats is not None and reading.stacks is not None:
@@ -161,8 +403,16 @@ class ScreenReader:
             frame = frames.get(zone)
             if frame is None:
                 continue
-            cards = [m.card for m in recognizer.recognize(frame, zone)]
+            matches = recognizer.recognize(frame, zone)
+            cards = [m.card for m in matches]
             where = "mano" if zone == HOLE_CARDS else "board"
+            weakest = min((m.rank_score for m in matches), default=1.0)
+            if weakest < MIN_RANK_SCORE:
+                reading.problems.append(f"{where} poco leggibile (valore {weakest:.2f}), attendo")
+                if time.monotonic() - self._uncertain_at >= UNCERTAIN_SUSPECT_GAP_SECONDS:
+                    self._uncertain_at = time.monotonic()
+                    self._save_suspect(frame, zone, cards, ["uncertain"])
+                continue
             if any(card.endswith("?") for card in cards):
                 reading.problems.append(f"seme non riconosciuto in {where}")
                 continue
@@ -170,10 +420,13 @@ class ScreenReader:
                 # A board of 1-2 cards does not exist: it is the flop half dealt.
                 reading.problems.append(f"{where} a metà ({len(cards)} carte), attendo")
                 continue
+            voted = self._voter.hole(cards) if zone == HOLE_CARDS else self._voter.board(cards)
+            if voted != cards:
+                self._save_suspect(frame, zone, cards, voted)
             if zone == HOLE_CARDS:
-                reading.hole = cards
+                reading.hole = voted
             else:
-                reading.board = cards
+                reading.board = voted
         if reading.hole and reading.board and set(reading.hole) & set(reading.board):
             reading.problems.append("la stessa carta letta in mano e sul board")
             reading.hole = reading.board = None
@@ -233,6 +486,7 @@ class ScreenReader:
         }
         read = {seat: r.state for seat, r in readings.items()}
         reading.shown = {seat for seat, r in readings.items() if r.face_up}
+        self._save_showdown(seats, reading)
         reading.seats = keep_through_reactions(read, self._seat_states)
         reacting = sorted(seat for seat, state in read.items() if state == SEAT_REACTION)
         if reacting:

@@ -142,6 +142,12 @@ class Spot:
     # as they do at every table the models were trained and rated on; a seat missing here
     # reads as "unknown".
     seat_stats: dict[int, tuple[float, ...]] = field(default_factory=dict)
+    # The table's memory of its players for the belief networks (`rl/belief_inputs.py::
+    # MemoryTracker`) and who each seat is in it (`memory_ids`, seat -> player id). With both,
+    # the `Observation`s carry `seat_memory` as they do at every table the models were trained on;
+    # without, every opponent reads as never seen.
+    memory: Any = None
+    memory_ids: dict[int, str] = field(default_factory=dict)
 
     def game(self) -> GameConfig:
         return GameConfig(
@@ -259,6 +265,25 @@ class _FixedStats:
         return None
 
 
+class _FixedMemory:
+    """Stands in for a `MemoryTracker` in a replay, like `_FixedStats`: gives the `Table` a view of
+    the real tracker with the spot's own seat identities (every seat here is the same replayer, so
+    the ids the table passes say nothing) and records nothing, the hand being a rebuilt one."""
+
+    def __init__(self, tracker: Any, ids: dict[int, str]) -> None:
+        self._tracker = tracker
+        self._ids = dict(ids)
+
+    def view(self, player_ids):
+        from pokerlab.rl.belief_inputs import MemoryView
+
+        ids = {seat: self._ids[seat] for seat in player_ids if seat in self._ids}
+        return MemoryView(self._tracker, ids, self._tracker.hands)
+
+    def record(self, *args, **kwargs) -> None:
+        return None
+
+
 def _table(spot: Spot, replayer: _Replayer) -> Table:
     """One shared Replayer in every seat: it is the engine that decides whose turn it is, so
     the script is consumed in the engine's own order and a caller cannot describe a sequence
@@ -269,6 +294,7 @@ def _table(spot: Spot, replayer: _Replayer) -> Table:
         [replayer] * game.num_players,
         rng=ArrangingRandom(spot.placements(), seed=spot.seed),
         stats_tracker=_FixedStats(spot.seat_stats) if spot.seat_stats else None,
+        memory_tracker=_FixedMemory(spot.memory, spot.memory_ids) if spot.memory is not None else None,
     )
     table.stacks = spot.table_stacks()
     return table
@@ -434,6 +460,9 @@ class ModelAdvice:
     # With the process's raise sizing `weighted` (`action_space.set_raise_sizing`), the raise a
     # drawn raise bin becomes: every open raise bin's level weighted by its probability.
     weighted_raise: Action | None = None
+    # The same model's opinion with the memory of the players cleared (every opponent never
+    # seen), for a version-5 model at a table that has a memory; None otherwise.
+    unseen: ModelAdvice | None = None
 
 
 def bb_number(chips: int, big_blind: int) -> str:
@@ -533,22 +562,20 @@ def advise(
         for index, legal in enumerate(mask)
     ]
 
-    advice: list[ModelAdvice] = []
-    for label, rating, model in models:
-        model.to(device)
+    def opinion(label: str, rating: float, model, seen: Observation) -> ModelAdvice:
         starting_stack = round(getattr(model, "feature_stack_bb", DEFAULT_STACK_MAX_BB) * big_blind)
         version = model.feature_version
         reader = model.belief_reader(device) if version == 5 else None
         if reader is not None:
             # Version 5 reads a belief about every opponent, its own network's: no sharing.
             features = encode_observation(
-                observation, big_blind=big_blind, starting_stack=starting_stack, legal_mask=mask,
-                version=version, beliefs=reader(observation, big_blind),
+                seen, big_blind=big_blind, starting_stack=starting_stack, legal_mask=mask,
+                version=version, beliefs=reader(seen, big_blind),
             )
         else:
             if (version, starting_stack) not in by_encoding:
                 by_encoding[(version, starting_stack)] = encode_observation(
-                    observation,
+                    seen,
                     big_blind=big_blind,
                     starting_stack=starting_stack,
                     legal_mask=mask,
@@ -576,18 +603,28 @@ def advise(
         weighted = None
         if raise_sizing() == "weighted" and any(mask[index] for index in RAISE_BINS):
             weighted = action_index_to_action(
-                RAISE_BINS[0], observation, legal_actions, weights=(probabilities, mask)
+                RAISE_BINS[0], seen, legal_actions, weights=(probabilities, mask)
             )
-        advice.append(
-            ModelAdvice(
-                label=label,
-                rating=rating,
-                best=best,
-                bins=sorted(legal_bins, key=lambda b: -b.probability),
-                value=float(value.item()),
-                weighted_raise=weighted,
-            )
+        return ModelAdvice(
+            label=label,
+            rating=rating,
+            best=best,
+            bins=sorted(legal_bins, key=lambda b: -b.probability),
+            value=float(value.item()),
+            weighted_raise=weighted,
         )
+
+    # The same decision with the table's memory of the players cleared, every opponent unseen:
+    # what a model of version 5 would say after "Azzera statistiche". Only where the memory
+    # exists and the model reads it; otherwise the two would be the same line.
+    unseen = replace(observation, seat_memory=None) if observation.seat_memory is not None else None
+    advice: list[ModelAdvice] = []
+    for label, rating, model in models:
+        model.to(device)
+        item = opinion(label, rating, model, observation)
+        if unseen is not None and model.feature_version == 5:
+            item = replace(item, unseen=opinion(label, rating, model, unseen))
+        advice.append(item)
     return advice
 
 

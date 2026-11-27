@@ -3384,6 +3384,59 @@ dependency (Flask, etc.) — it ships with Python. Architecture:
     actions of a hand can be missed, which leans the figures towards what is easy to see.
     Every seated player counts as dealt in. Pinned in `test_gui_screen_reader.py` and
     `test_gui_spot.py`.
+  - **The belief networks' memory is the screen's too** (`SpotFrame.memory`, a
+    `belief_inputs.MemoryTracker`; `Spot.memory`/`memory_ids`; `spot._FixedMemory` hands the replay's
+    `Table` a `MemoryView` and records nothing): fed at the same hand boundary as the statistics
+    (`memory_hand_from_actions`, `MemoryTracker.record_memory_hand`), so a version-5 model's `seat_memory`
+    is not empty as it used to be. What differs from a training table: the opponents' cards are never
+    read, so every player is "not shown" (the memory reads a hand's cards only through a showdown), and
+    a player's result is the last stack read minus the starting one where the screen gave both, else
+    a folder loses what it put in and anyone else counts 0 (`_hand_results_bb`). The tracker has no
+    `forget`: a chair's occupant is a counter (`chair3#2`, `_forget_chair`), bumped wherever the
+    statistics forget the chair, so whoever sits there next is never seen. "Azzera statistiche" replaces
+    the tracker and the counters, as a training table starts both afresh; "avversari sempre nuovi" gives
+    the models no memory. **The advice shows both**: for a version-5 model at a table with a memory,
+    `advise` asks twice (`ModelAdvice.unseen`: the same observation with `seat_memory=None`) and the panel
+    writes "| azzerata: ..." beside each model's line and the options of the first.
+  - **The cards are voted** (`screen_reader.CardVoter`, window 12 readings): a frame misreads a rank
+    now and then (Q for 9, J for 7, A for 6 -- measured in `spot_screen.log`, where one hand reads two or
+    three values for seconds), so the hole cards are the plurality of the hand's readings and the board is
+    voted card by card. A new hand (no card and not the same suits in common, the button moving, an empty
+    reading) starts a new vote. The stored crops read 205/205 leave-one-out and survive +-6 degrees of
+    rotation, so rotation alone is not the cause; every reading the vote overruled is saved as
+    `vision_data/suspect/` (gitignored, 300 a run, named with what was read and voted): the live misreads
+    to label, or to train a detector on, if the vote is not enough. **The action button lies over the
+    right card** ("CHIAMA", "PUNTA": the bottom of its rank is covered, the "2" became Q, the "4" J):
+    a hand's right glyph under `COVERED_BELOW` (0.85) of the left one's height is matched against the top
+    part of every example (`CardRecognizer.match(covered=)`, `SlotReading.mask`); on labelled crops with a
+    button painted over, 7/36 -> 36/36 (`test_vision_covered_rank.py`).
+  - **A card read with little confidence is dropped** (`MIN_RANK_SCORE` 0.75; correct reads are 0.91-1.0 on
+    the labelled crops, a rank half under the action button 0.86): a client popup ("Salva e chiudi") hid the
+    ranks and the best match of a few stray pixels read 0.5 and 0.67 as a hand. The reading is refused
+    ("mano poco leggibile", the screen keeps what it had) and the frame is saved as a suspect
+    (`...-vote-uncertain`, at most one every 5 s). A running app keeps the recogniser it started with:
+    restart it to get a fix, or its votes keep being the old misreads.
+  - **Showdowns** (`ScreenReader._save_showdown`, `_read_showdown_cards`): with the whole board out, every
+    opponent seat reading face up is read with the hand's recogniser (the same two-card layout, smaller:
+    scores 0.73-0.90, accepted above `SHOWDOWN_READ_SCORE` 0.7, voted per seat), into
+    `ScreenReading.shown_cards`; the actions box writes them beside the player on its "Showdown:" line
+    ("Mario (UTG) [Ac Ah]"), and the player-zone frame is saved to `vision_data/showdown/` (3 a seat and
+    hand, gitignored) with the reading in its name. A seat's cards are **trusted** (`ShowdownRead.trusted`)
+    only with `SHOWDOWN_MIN_READS` 3 readings of which 75% agree, and none of them a card another seat, your
+    hand or the board has (`_clashing_seats`); only those are shown in the box and given to the belief memory
+    as a shown hand with the board (`memory_hand_from_actions(shown_cards=, board=)`, `SpotFrame._shown_hands`:
+    the others stay "not shown", a muck, which HandHQ's training data has). The vote overruling a reading, a
+    clash and a face-up seat unreadable 4 readings in a row go to `vision_data/suspect/` (`showdown-...`).
+    **Measured on 39 frames of `vision_data/showdown/`, read by eye** (the seat's box is laid out
+    differently: its cards sit left or right in it): 38 read right, none wrong, 1 refused (a "VINNER"
+    banner over the cards). Three fixes came out of it: a white fleck above the rank (11 px) was the topmost
+    blob and read as a 9 at 0.17 (`MIN_RANK_HEIGHT_SHARE`: the rank is at least 40% of the tallest blob on
+    its side, in `rank_glyph_box`, hero's too); the fixed cut at 0.47 falls inside the right rank when
+    the cards sit further left, and leaves a sliver that matches some glyph at 0.7, so
+    `CardRecognizer.recognize_shown_hand` reads the hand with the fixed cut and with one found from the two
+    rank glyphs (`find_hand_cut`) and keeps the reading whose weakest card scores higher; a CHECK / CHIAMA
+    / ALL-IN pill over the cards is the covered match above. Still few hands (13), all in one
+    session: keep adding frames before trusting 0.7 as the line.
 - **The action to take is drawn, and bold, on the advice panel's first line**, alone and
   in capitals ("FOLD", "RAISE A 6 BB"; `.upper()`, `_sampled_action`): one bin of the best-rated model drawn by its
   probabilities, as it would play at a table, not its likeliest one. **Drawn once per
@@ -3711,7 +3764,12 @@ collected in the vision screen; the accuracies quoted are against the crops in
     last picture of the hand: up (won the pot: called, or checked), down (called or bet that
     much), unchanged (folded facing a bet, checked otherwise). Only the stack: no stack read,
     nothing guessed, and the rebuild stops there. The actions box adds "(fine mano dedotta
-    dagli stack)".
+    dagli stack)". **Never past the board the last picture showed**: an unchanged stack proves
+    no check on a street whose cards that picture did not have (`next_action`, `needed`), so a
+    hand that ended -- or a screen that jumped to the next deal -- before the flop is not
+    completed as nine checks on flop, turn and river (it was: a limped pot, "nothing had
+    happened", came out as a full hand of checks and was recorded in the statistics and the
+    memory). A board not read at all (`board_cards` None) keeps the old behaviour.
   - **A wrong FOLD or ALL_IN is taken back** (`SpotFrame._heal_script`, before every
     rebuild): one the screen contradicts for `HEAL_READINGS` (3) readings in a row --
     the player still holding cards (`in_hand`), still chips behind -- goes, with all
