@@ -391,7 +391,7 @@ def test_the_plan_with_a_policy_still_has_every_axis_and_every_worker():
             lr_anneal_final=1e-5, lr_anneal_iterations=500, entropy_anneal_start=0.1,
             entropy_anneal_final=1e-4, entropy_anneal_iterations=500, style_share=0.3,
             style_spread=0.5, style_temperature_spread=0.2, style_jitter=0.1,
-            belief_oracle=0.5, belief_oracle_iterations=500,
+            belief_oracle=0.5, belief_oracle_iterations=500, hidden=512, num_layers=3,
         )
     )
     plan = hyperparameter_plan(5, [None] * 5, start, rng=random.Random(1), policy=policy)
@@ -411,7 +411,28 @@ def train_args(tmp_path, *extra: str) -> Namespace:
     )
 
 
-PARENT_SETTINGS = {"lr": 2.5e-4, "hands": 512, "ppo_epochs": 4}
+PARENT_SETTINGS = {"lr": 2.5e-4, "hands": 512, "ppo_epochs": 4, "hidden": 512, "num_layers": 3}
+
+
+def test_a_parent_of_the_other_trunk_is_no_step_on_the_shape(tmp_path):
+    """A plain parent of a residual run gave it no shape (that came from `[network]`): the
+    shape is left out on both sides, a step of 0 for the optimizer, and the rest still counts."""
+    from pokerlab.rl.train import parent_step_axes, record_sweep_observation
+
+    plain = {"lr": 2.5e-4, "hands": 512, "hidden": 512, "num_layers": 3}
+    assert parent_step_axes(plain, 1) == {"lr": 2.5e-4, "hands": 512}
+    assert parent_step_axes(plain, 0) == plain
+    assert parent_step_axes({**plain, "settings": {"residual": 1}}, 1)["num_layers"] == 3
+
+    args = train_args(tmp_path, "--parent-label", "p", "--parent-checkpoint", "p.pt",
+                      "--residual", "1", "--num-layers", "2")
+    record_sweep_observation(
+        args, label="c", parent_rating=1500.0, parent_settings=parent_step_axes(plain, 1),
+        rating=1510.0, cpu_seconds=10.0,
+    )
+    [seen] = read_observations(tmp_path)
+    assert "num_layers" not in seen.settings and "hidden" not in seen.settings
+    assert "lr" in seen.settings and "lr" in seen.parent_settings
 
 
 def test_a_resumed_worker_leaves_one_observation_with_both_halves_of_its_step(tmp_path, capsys):

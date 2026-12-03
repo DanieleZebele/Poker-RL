@@ -197,8 +197,8 @@ class PokerActorCritic(nn.Module):
         self.head_hidden = head_hidden
         self.head_layers = head_layers
         # 1: each trunk is a `Linear` into `hidden`, `num_layers` residual blocks and a final
-        # LayerNorm (SimBa, Lee et al. 2025), instead of `num_layers` plain blocks. A study
-        # setting: the fleet's models are all 0, and a checkpoint without the key is 0.
+        # LayerNorm (SimBa, Lee et al. 2025), instead of `num_layers` plain blocks. The fleet's
+        # `[network] residual` (1 since 2026-12-02); a checkpoint without the key is 0.
         if residual not in (0, 1):
             raise ValueError(f"residual is 0 or 1, not {residual!r}")
         self.residual = int(residual)

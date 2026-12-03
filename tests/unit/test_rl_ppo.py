@@ -988,6 +988,47 @@ def test_the_deadline_is_the_only_cap_when_nothing_says_stop(tmp_path, monkeypat
     assert (passes, sessions) == (0, 0)
 
 
+def test_the_deadline_waits_while_another_worker_is_still_training(
+    tmp_path, monkeypatch, capsys
+):
+    """The supervisor touches the hold while some worker of the generation still
+    works; every move restarts the cap, so a fast worker keeps filling for as long
+    as the slow ones train, and only a hold that stopped moving lets the cap run."""
+    import pokerlab.rl.train as train_module
+    from pokerlab.rl.train import run_elo_fill_in
+
+    _patch_sessions(monkeypatch, FakeSessions(sessions_played=1))
+    # The first reading is the one taken as the phase starts; the next three moved
+    # (another worker still training), then the hold stands still.
+    beats = iter([1, 2, 3, 4])
+    monkeypatch.setattr(train_module, "_hold_beat", lambda _path: next(beats, 4))
+
+    # No time at all on the cap: only the hold keeps the phase going.
+    passes, sessions = run_elo_fill_in(_fill_args(tmp_path, fill_deadline_minutes=0.0), GAME6)
+
+    assert (passes, sessions) == (3, 3)
+    assert "tetto sospeso" in capsys.readouterr().out
+
+
+def test_the_hold_sits_beside_the_stop_flag_and_is_read_by_its_moves(tmp_path):
+    import os
+
+    from pokerlab.rl.phases import FILL_HOLD_FILENAME, fill_hold_path
+    from pokerlab.rl.train import _hold_beat
+
+    stop = tmp_path / "state" / "FILL_STOP"
+    hold = fill_hold_path(stop)
+    assert hold == tmp_path / "state" / FILL_HOLD_FILENAME
+    assert _hold_beat(None) is None
+    assert _hold_beat(hold) is None  # not touched yet
+    hold.parent.mkdir(parents=True)
+    hold.touch()
+    os.utime(hold, ns=(1_000, 1_000))
+    first = _hold_beat(hold)
+    os.utime(hold, ns=(2_000, 2_000))
+    assert _hold_beat(hold) != first
+
+
 def test_a_fill_in_pass_can_never_prune(tmp_path, monkeypatch):
     """It draws with a top bias, and eligibility for deletion is a percentile of
     games -- so a pruning pass under this draw would eat the middle of the
@@ -1295,6 +1336,25 @@ def test_only_checkpoints_of_the_same_network_are_accepted_as_parents(tmp_path):
     assert not accepts(tmp_path / "broken.pt")  # unreadable
     assert not accepts(tmp_path / "missing.pt")
     assert not same_network_filter(wide.shape, {**wide.equity, "hidden": 9999})(tmp_path / "wide.pt")
+
+
+def test_without_a_shape_any_trunk_is_a_parent_but_not_other_inputs(tmp_path):
+    """With the weights from scratch the shape is a setting of the sweep, so a parent of any
+    shape gives its settings; what it read (encoder, feature version) still has to match."""
+    from pokerlab.rl.train import same_network_filter
+
+    wide = tiny_model(hidden=64, num_layers=2)
+    narrow = tiny_model(hidden=32, num_layers=1, residual=1)
+    old = tiny_model(hidden=32, num_layers=1, feature_version=4)
+    for name, model in (("wide", wide), ("narrow", narrow), ("old", old)):
+        save_checkpoint(tmp_path / f"{name}.pt", model, None, iteration=0)
+
+    any_shape = same_network_filter(None, wide.equity)
+    assert any_shape(tmp_path / "wide.pt") and any_shape(tmp_path / "narrow.pt")
+    assert not any_shape(tmp_path / "old.pt")  # another feature version
+    assert not same_network_filter(None, {**wide.equity, "hidden": 9999})(tmp_path / "wide.pt")
+    # and asked with a shape, the same cache still tells the shapes apart
+    assert not same_network_filter(wide.shape, wide.equity)(tmp_path / "narrow.pt")
 
 
 def test_a_validation_pass_gives_the_same_result_whether_forked_copies_play_it_or_not(tmp_path):

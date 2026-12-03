@@ -1,10 +1,10 @@
 
 [fleet]
-worker_ceiling = 5
+worker_ceiling = 2
 device = "cpu"      # "auto": the GPU if torch sees one, else "cpu"; or "cpu" / "cuda" to force it
 update_device = "auto"   # where the PPO update and the critic run: "same" as device; "auto" = the GPU if the machine has one, else as device; or "cpu" / "cuda". The hands are always played on device
 collect_workers = 30  # forked copies of each worker that play its iteration's hands at the same time (~120 MB each while they run); 1 = none. cpu only
-session_workers = 15   # the same for the sessions of a rated pass: the validation, the pass against the anchors, the Elo passes. cpu only
+session_workers = 20   # the same for the sessions of a rated pass: the validation, the pass against the anchors, the Elo passes. cpu only
 
 [elo]
 k_schedule = "0:16, 20:11, 45:7.4, 80:5, 140:3.4, 225:2.3, 325:1.6, 500:1.05, 750:0.72, 1200:0.49, 1700:0.33, 2500:0.22, 3750:0.15, 5500:0.1, 8500:0.07, 12000:0.047, 18000:0.032, 27500:0.022, 40000:0.015, 60000:0.01"
@@ -57,7 +57,14 @@ style_scales = [
 
 [network]
 hidden = 512        # width of each trunk's layers (policy and critic have one each, same shape, separate weights)
-num_layers = 3       # layers in each trunk
+num_layers = 3       # layers in each trunk (residual blocks with residual = 1)
+                     # hidden and num_layers are sweep axes while inherit_weights is false: these are where a worker
+                     # with no parent starts, or one whose parent's trunks were of the other kind (residual or plain);
+                     # a step stays in 128-1024 wide and 1-6 deep (loop._HP_BOUNDS)
+residual = 1         # 1: each trunk is a Linear, num_layers residual blocks x + Linear(ReLU(Linear(LayerNorm(x)))) and a
+                     # LayerNorm (SimBa), policy and critic alike; 0: num_layers plain Linear-LayerNorm-ReLU. On since
+                     # 2026-12-02 (P2: as good or better, and it is what keeps a larger network from starting slowly).
+                     # A block has two Linear: 512 x 3 blocks costs +16% a decision and 2x a PPO step over 512 x 3 plain
 head_hidden = 256    # width of the hidden layers of each head (policy and value)
 head_layers = 1      # hidden layers in each head before its output layer (0 = the output layer alone)
 critic_bins = 101    # 0: the critic is one value (squared error); N >= 2: a classifier over N
@@ -88,14 +95,14 @@ parent_tiers = "5, 10, 100, all"   # Where a worker's parent comes from.
 
 [starting-point]
 lr = 0.0001
-hands = 20000                # per iteration 
+hands = 40000                # per iteration 
 opponent_probability = 0.8
 ppo_epochs = 2
 clip_epsilon = 0.2
 minibatch_size = 10000
 gae_lambda = 0.7
 value_coef = 1.0
-policy_max_grad_norm = 0.7  # the policy's gradient clip
+policy_max_grad_norm = 1.0  # the policy's gradient clip
 pool_top_share = 0.8
 pool_top_n = 100
 # the annealing curves, counted from the start of each worker's own run (0 iterations: no annealing; 0 stays 0 under the sweep)
@@ -114,7 +121,7 @@ belief_oracle_iterations = 500  # the iterations over which belief_oracle falls 
 
 [sweep]
 inherit_weights = false           # false: every worker trains from scratch, taking only its parent's settings (the parent being the final model of a run from scratch too), so the sweep's gain is the settings' step alone. true: a worker resumes its parent's weights
-inherit_hyperparameters = true    # true: a worker perturbs its parent's settings (the sweep). false: every worker uses exactly [starting-point], no perturbation, no optimizer
+inherit_hyperparameters = false    # true: a worker perturbs its parent's settings (the sweep). false: every worker uses exactly [starting-point], no perturbation, no optimizer
 hp_multipliers = [0.8, 1.0, 1.3]
 sweep_optimizer = true    # true: steer the multipliers by Elo gained per unit of CPU (uniform until warmed up). false: uniform draw, the estimate is still logged
 sweep_explore = 0.35       # chance an axis is drawn uniformly anyway (keeps every effect measurable)
@@ -147,7 +154,7 @@ fill_sessions = 10
 
 [pruning]
 global_trigger_size = 5000
-global_eliminate_fraction = 0.01
+global_eliminate_fraction = 0.1
 global_protect_percentile = 0.0
 prune_protect_top = 100    # the pruning keeps the 100 best-rated models whatever they play; below them it removes the
                            # models that play most like another (rl/diversity.py, studies/agents/diversity_study.py)

@@ -102,7 +102,7 @@ from pokerlab.rl.monitor import (  # noqa: F401 - re-exported for --status and t
     stage_label,
     worker_progress,
 )
-from pokerlab.rl.phases import FILL_DRAINING_FILENAME, FILL_STOP_FILENAME
+from pokerlab.rl.phases import FILL_DRAINING_FILENAME, FILL_STOP_FILENAME, fill_hold_path
 from pokerlab.rl.pool_registry import (
     DEFAULT_ELIMINATION_FRACTION,
     DEFAULT_K_SCHEDULE,
@@ -113,6 +113,7 @@ from pokerlab.rl.pool_registry import (
     format_k_schedule,
     k_schedule_text,
 )
+from pokerlab.rl.policy import DEFAULT_HIDDEN, DEFAULT_NUM_LAYERS
 from pokerlab.rl.ppo import PPOConfig
 from pokerlab.rl.rollout import DEFAULT_CONCURRENT_TABLES, DEFAULT_TABLE_HANDS
 
@@ -148,6 +149,7 @@ from pokerlab.rl.train import (
     DEFAULT_FILL_SESSIONS,
     DEFAULT_LR_ANNEAL_FINAL,
     RUN_METADATA_VERSION,
+    SHAPE_AXES,
     TrainConfig,
     add_network_arguments,
     add_oracle_arguments,
@@ -156,6 +158,7 @@ from pokerlab.rl.train import (
     recorded_axes,
     same_network_filter,
     scratch_run_filter,
+    trunk_residual,
 )
 from pokerlab.rl.training_pool import (
     DEFAULT_TOP_N,
@@ -459,6 +462,8 @@ HP_AXES = (
     "style_jitter",
     "belief_oracle",
     "belief_oracle_iterations",
+    "hidden",
+    "num_layers",
 )
 
 # The axes whose values are counts, so a value is cast back to `int`. Everything
@@ -474,6 +479,8 @@ _HP_INT_AXES = frozenset(
         "lr_anneal_iterations",
         "entropy_anneal_iterations",
         "belief_oracle_iterations",
+        "hidden",
+        "num_layers",
     }
 )
 
@@ -517,6 +524,16 @@ _HP_PROBABILITY_AXES = frozenset({"opponent_probability", "pool_top_share", "sty
 # and can never reach 1. Stored, passed and reported as lambda everywhere else.
 _HP_COMPLEMENT_AXES = frozenset({"gae_lambda"})
 _COMPLEMENT_FLOOR = 1e-3
+
+# **The one exception to "unbounded": the network's shape** (`SHAPE_AXES`, swept only when every
+# worker trains from scratch). Parents are chosen by rating, not by rating per CPU second, so a
+# lineage whose larger network is worth a few points would grow without limit -- and its cost is
+# not only its own: every model in the store sits at other workers' tables as a pool opponent (two
+# thirds of the decisions of a training run), in every rated pass and perhaps among the anchors,
+# where the sweep optimizer's cost term never sees it. P1 measured nothing worth the size from
+# scratch, so the box is where it was measured: from a quarter of today's width to twice it, and
+# up to six blocks. A product outside it is put back on its edge.
+_HP_BOUNDS: dict[str, tuple[int, int]] = {"hidden": (128, 1024), "num_layers": (1, 6)}
 
 # Which arm produced a worker's settings, recorded in its published model as
 # `hp_arm`. Not cosmetic: an inherited point correlates with its parent's
@@ -574,6 +591,10 @@ class Hyperparameters:
     # iterations over which it falls to 0.
     belief_oracle: float = TrainConfig.belief_oracle
     belief_oracle_iterations: int = TrainConfig.belief_oracle_iterations
+    # The trunks' width and depth (`SHAPE_AXES`): swept when the weights start from scratch, held at
+    # the fleet's `[network]` when they are inherited. The heads and `residual` stay the fleet's.
+    hidden: int = DEFAULT_HIDDEN
+    num_layers: int = DEFAULT_NUM_LAYERS
     arm: str = HP_ARM_SAMPLED
 
 
@@ -654,6 +675,8 @@ def starting_hyperparameters(args: argparse.Namespace) -> Hyperparameters:
         style_jitter=args.style_jitter,
         belief_oracle=args.belief_oracle,
         belief_oracle_iterations=args.belief_oracle_iterations,
+        hidden=args.hidden,
+        num_layers=args.num_layers,
         arm=HP_ARM_SAMPLED,
     )
 
@@ -665,6 +688,7 @@ def _perturbed(
     arm: str,
     multipliers: Sequence[float],
     policy: SweepPolicy | None = None,
+    held: frozenset[str] = frozenset(),
 ) -> Hyperparameters:
     """`start` with each axis multiplied by one of `multipliers`.
 
@@ -674,9 +698,12 @@ def _perturbed(
     have limits nobody measured decide how far the fleet may go, while the ranking
     that chooses parents is the bound. See the note above `HP_AXES`.
 
-    The two limits that remain: a probability is capped at 1.0, and a count is
-    floored at 1 by `_moved_count`, which also makes sure a count actually moves
-    when the multiplier says it should.
+    The limits that remain: a probability is capped at 1.0, a count is floored at 1
+    by `_moved_count`, which also makes sure a count actually moves when the
+    multiplier says it should, and the network's shape stays in `_HP_BOUNDS`.
+
+    An axis in `held` keeps its value (a multiplier of 1): the shape, when the
+    weights are inherited and so cannot change shape.
 
     **Which multiplier an axis takes is `policy`'s call when there is one**
     (`rl/sweep_optimizer.py`: tilted toward the steps that gained Elo per unit of
@@ -688,6 +715,8 @@ def _perturbed(
     for axis in HP_AXES:
         before = start[axis]
         multiplier = chosen[axis] if chosen is not None else rng.choice(multipliers)
+        if axis in held:
+            multiplier = 1.0
         if axis in _HP_COMPLEMENT_AXES:
             complement = max(1.0 - float(before), _COMPLEMENT_FLOOR)
             moved[axis] = max(0.0, 1.0 - complement * multiplier)
@@ -699,6 +728,9 @@ def _perturbed(
             # Direction-aware, because plain rounding leaves a count stuck at 2
             # in both directions -- see `_moved_count`.
             value = _moved_count(float(before), value, multiplier, axis)
+        if axis in _HP_BOUNDS and multiplier != 1.0:
+            low, high = _HP_BOUNDS[axis]
+            value = min(max(value, low), high)
         moved[axis] = value
     return Hyperparameters(**_typed(moved), arm=arm)
 
@@ -708,6 +740,9 @@ def perturb_hyperparameters(
     rng: random.Random,
     multipliers: Sequence[float] = HP_MULTIPLIERS,
     policy: SweepPolicy | None = None,
+    *,
+    held: frozenset[str] = frozenset(),
+    shape: dict[str, int] | None = None,
 ) -> Hyperparameters | None:
     """The parent's settings, each axis multiplied by one of `multipliers`.
 
@@ -716,16 +751,23 @@ def perturb_hyperparameters(
     nor in the `settings` it recorded -- so the caller can start
     from the fleet's own settings rather than invent a lineage that does not
     exist.
+
+    `shape` (the fleet's `hidden` and `num_layers`) replaces the parent's shape
+    as the starting point: `hyperparameter_plan` passes it for a parent whose
+    trunks were of the other kind (residual or plain), whose number of layers
+    means another network.
     """
     if not parent or parent.get("schema") != RUN_METADATA_VERSION:
         return None
     # An axis added after the parent was published is read from the `settings`
     # it recorded: what the fleet ran it with, which is what it trained with.
     values = recorded_axes(parent)
+    if shape is not None:
+        values.update(shape)
     if any(axis not in values for axis in HP_AXES):
         return None
     return _perturbed(
-        values, rng, arm=HP_ARM_INHERITED, multipliers=multipliers, policy=policy
+        values, rng, arm=HP_ARM_INHERITED, multipliers=multipliers, policy=policy, held=held
     )
 
 
@@ -738,6 +780,8 @@ def hyperparameter_plan(
     multipliers: Sequence[float] = HP_MULTIPLIERS,
     policy: SweepPolicy | None = None,
     fallback_arm: str = HP_ARM_FALLBACK,
+    held: frozenset[str] = frozenset(),
+    residual: int | None = None,
 ) -> list[Hyperparameters]:
     """What each worker of a generation trains with: its parent's settings, every
     axis perturbed -- or `start`'s, for a worker with no parent.
@@ -774,17 +818,30 @@ def hyperparameter_plan(
     settings. `run_loop` passes `HP_ARM_SAMPLED` with every parent `None` when
     `--no-inherit-hyperparameters` is set: then *every* worker is one independent
     step from the fleet's own values, which is what that arm has always meant.
+
+    `held` axes keep their starting value (the shape, when the weights are
+    inherited). `residual` is the kind of trunk the workers build: a parent whose
+    trunks were of the other kind passes on every setting but its shape, which
+    starts from `start`'s (the fleet's `[network]`) instead; None keeps every
+    parent's shape.
     """
     start_values = {axis: getattr(start, axis) for axis in HP_AXES}
+    fleet_shape = {axis: getattr(start, axis) for axis in SHAPE_AXES}
     plan: list[Hyperparameters] = []
     for worker in range(workers):
-        inherited = perturb_hyperparameters(parents[worker], rng, multipliers, policy)
+        parent = parents[worker]
+        other_trunk = residual is not None and parent is not None and trunk_residual(parent) != residual
+        inherited = perturb_hyperparameters(
+            parent, rng, multipliers, policy, held=held,
+            shape=fleet_shape if other_trunk else None,
+        )
         if inherited is not None:
             plan.append(inherited)
             continue
         plan.append(
             _perturbed(
-                start_values, rng, arm=fallback_arm, multipliers=multipliers, policy=policy
+                start_values, rng, arm=fallback_arm, multipliers=multipliers, policy=policy,
+                held=held,
             )
         )
     return plan
@@ -895,11 +952,14 @@ def launch_worker(
         "--iterations", str(args.iterations),
         "--hands", str(hp.hands),
         *table_arguments(table_mix_from_args(args)),
-        # The fleet's network shape, as `config.toml` resolved it when this
-        # generation started.
+        # The network's shape: the trunks' width and depth from the plan (swept
+        # when the weights start from scratch, the fleet's otherwise), the rest
+        # as `config.toml` resolved it when this generation started.
         *[
             token
-            for key, value in network_shape(args).items()
+            for key, value in {
+                **network_shape(args), "hidden": hp.hidden, "num_layers": hp.num_layers
+            }.items()
             for token in (f"--{key.replace('_', '-')}", str(value))
         ],
         "--equity-model", args.equity_model,
@@ -1089,9 +1149,17 @@ def wait_for_workers(
     withdrawn here -- the next generation removes it before launching anything,
     so a stale flag cannot release the next generation's workers the moment they
     start.
+
+    **Until then, the hold** (`phases.fill_hold_path`): at every poll while some
+    worker is still doing its own work, the supervisor touches the file beside the
+    flag, and a filling worker restarts its deadline whenever it sees it move. So
+    the deadline never ends a worker's filling while another of the generation is
+    still training; it only counts once nobody touches the hold, which in practice
+    means this supervisor has died.
     """
     failures: list[tuple[int, int]] = []
     released = False
+    hold = fill_hold_path(fill_stop) if fill_stop is not None else None
     remaining = list(processes)
     while remaining:
         still_running = []
@@ -1104,22 +1172,28 @@ def wait_for_workers(
         remaining = still_running
         if not remaining:
             break
-        if (
-            fill_stop is not None
-            and not released
-            and all(
+        if fill_stop is not None and not released:
+            if all(
                 (worker_dir / FILL_DRAINING_FILENAME).exists()
                 for _worker, worker_dir, _process in remaining
-            )
-        ):
-            fill_stop.parent.mkdir(parents=True, exist_ok=True)
-            fill_stop.touch()
-            released = True
-            print(
-                f"  generazione completa: {len(remaining)} worker in riempimento elo, "
-                "dato il via libera a chiudere",
-                flush=True,
-            )
+            ):
+                fill_stop.parent.mkdir(parents=True, exist_ok=True)
+                fill_stop.touch()
+                released = True
+                print(
+                    f"  generazione completa: {len(remaining)} worker in riempimento elo, "
+                    "dato il via libera a chiudere",
+                    flush=True,
+                )
+            else:
+                # Someone is still working: the filling workers' deadline is held.
+                # A failed touch (a hiccup of the volume) costs one beat, never the
+                # generation: the workers check far less often than this polls.
+                try:
+                    hold.parent.mkdir(parents=True, exist_ok=True)
+                    hold.touch()
+                except OSError:
+                    pass
         sleep(poll_seconds)
     return failures
 
@@ -1243,6 +1317,71 @@ def run_requested_benchmark_arena(
     return True
 
 
+# How low the signature backfill runs beside the workers (`os.nice`): it must never slow them.
+SIGNATURE_BACKFILL_NICE = 10
+
+
+def start_signature_backfill(
+    args: argparse.Namespace,
+    generation: int,
+    running: subprocess.Popen | None,
+    *,
+    popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+) -> subprocess.Popen | None:
+    """Start the process that signs the store's models for the pruning by diversity
+    (`python -m pokerlab.rl.diversity`), beside this generation's workers; the process this returns
+    is what to pass the next time.
+
+    **Why the supervisor does it.** The pruning reads every model's signature, and before this the
+    pruning computed them itself, at most `SIGNATURES_PER_PRUNE` a pass: the first prune of a store
+    of 5,000 would have found ~300 signed models. Signing them here, a generation at a time, while
+    the workers train, keeps the store signed by the time the pruning needs it.
+
+    One a machine at a time: one still running from an earlier generation is left to finish. It
+    takes the models in a random order, so the machines of the fleet mostly sign different ones,
+    and runs at a lower priority with one thread. Not started without the probes file or with
+    the population passes off (nothing prunes then)."""
+    if running is not None:
+        code = running.poll()
+        if code is None:
+            print("  firme per il pruning: il calcolo avviato prima e' ancora in corso", flush=True)
+            return running
+        if code != 0:
+            print(f"  firme per il pruning: il calcolo precedente e' uscito con codice {code}", flush=True)
+    probes = Path(args.diversity_probes)
+    if not args.global_elo or not probes.is_file():
+        return None
+    log_path = Path(args.log_dir) / f"signatures-gen{generation:04d}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable, "-u", "-m", "pokerlab.rl.diversity",
+        "--root", str(args.global_root),
+        "--global-dir", str(args.global_dir),
+        "--probes", str(probes),
+        "--nice", str(SIGNATURE_BACKFILL_NICE),
+    ]
+    environment = dict(os.environ)
+    environment["OMP_NUM_THREADS"] = "1"
+    environment["MKL_NUM_THREADS"] = "1"
+    with log_path.open("w", encoding="utf-8") as handle:
+        process = popen(command, stdout=handle, stderr=subprocess.STDOUT, env=environment)
+    print(f"  firme per il pruning: calcolo avviato; log in {log_path}", flush=True)
+    return process
+
+
+def stop_signature_backfill(process: subprocess.Popen | None, timeout: float = 10.0) -> None:
+    """End the backfill when the loop ends. Safe at any moment: a signature is written to a
+    file of its own and renamed into place."""
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def format_leaderboard(registry: PoolRegistry, limit: int = 15) -> str:
     rows = [f"{'#':>3}  {'modello':<52}{'rating':>8}{'partite':>9}"]
     ranked = [member for member in registry.ranked() if not member.frozen]
@@ -1285,9 +1424,13 @@ def parent_filter(args: argparse.Namespace) -> Callable[[Path], bool]:
     """Which models can be a worker's parent this generation: models of the worker's own
     network (`same_network_filter`) and, with `inherit_weights` off, only the final models of
     runs that trained from scratch too (`scratch_run_filter`): a child that starts from nothing
-    is compared with a parent that did, never with a fine-tuned model or a snapshot cut short."""
+    is compared with a parent that did, never with a fine-tuned model or a snapshot cut short.
+
+    With `inherit_weights` off the shape is not asked for (`same_network_filter(None, ...)`):
+    the worker takes only the parent's settings, and the shape is one of them (`SHAPE_AXES`).
+    The inputs (encoder, feature version, belief) still have to be the worker's."""
     same_network = same_network_filter(
-        network_shape(args),
+        network_shape(args) if args.inherit_weights else None,
         encoder_config(load_equity_checkpoint(args.equity_model)),
         args.feature_version,
         file_fingerprint(args.belief_model) if args.feature_version == 5 else None,
@@ -1404,6 +1547,7 @@ def run_loop(
         if filled:
             print(f"  stili dei modelli: {filled} aggiunti dai checkpoint", flush=True)
 
+    signer: subprocess.Popen | None = None
     while not stopping:
         if args.generations and state.generation >= args.generations:
             print(f"raggiunte {args.generations} generazioni, fine.")
@@ -1430,6 +1574,7 @@ def run_loop(
         # Before anything is launched: a flag left by the previous generation
         # would release this one's workers the instant they reached the phase.
         fill_stop.unlink(missing_ok=True)
+        fill_hold_path(fill_stop).unlink(missing_ok=True)
         # The authoritative member files, not the (minutes-old) snapshot: this
         # picks parents, once per generation, so it can afford the read.
         ranking = load_global_registry(global_dir)
@@ -1443,10 +1588,15 @@ def run_loop(
             accept_path=parent_filter(args),
         )
         if None in plan:
+            if args.inherit_weights:
+                wanted = (f"con la rete {args.hidden}x{args.num_layers} (testa "
+                          f"{args.head_hidden}x{args.head_layers}, feature v{args.feature_version})")
+            else:
+                wanted = (f"di una run da zero con feature v{args.feature_version} e lo stesso "
+                          "encoder/belief")
             print(
-                f"  {plan.count(None)} worker senza genitore: nessun modello con la rete "
-                f"{args.hidden}x{args.num_layers} (testa {args.head_hidden}x{args.head_layers}, "
-                f"feature v{args.feature_version}) nello store, partono da zero",
+                f"  {plan.count(None)} worker senza genitore: nessun modello {wanted} nello "
+                "store, partono dai valori di config.toml",
                 flush=True,
             )
         # Read once per generation, off the very checkpoints the workers are
@@ -1470,6 +1620,10 @@ def run_loop(
             multipliers=args.hp_multipliers,
             policy=sweep_policy,
             fallback_arm=fallback_arm,
+            # Weights move only between networks of one shape: with them inherited the
+            # shape is the fleet's, swept only when every worker starts from scratch.
+            held=frozenset(SHAPE_AXES) if args.inherit_weights else frozenset(),
+            residual=args.residual,
         )
         processes = []
         for worker in range(args.workers):
@@ -1498,7 +1652,10 @@ def run_loop(
         arms = [hp.arm for hp in hp_plan]
         spread = (
             f"lr {min(hp.lr for hp in hp_plan):g}-{max(hp.lr for hp in hp_plan):g}, "
-            f"mani {min(hp.hands for hp in hp_plan)}-{max(hp.hands for hp in hp_plan)}"
+            f"mani {min(hp.hands for hp in hp_plan)}-{max(hp.hands for hp in hp_plan)}, "
+            f"rete {min(hp.hidden for hp in hp_plan)}-{max(hp.hidden for hp in hp_plan)} x "
+            f"{min(hp.num_layers for hp in hp_plan)}-{max(hp.num_layers for hp in hp_plan)}"
+            + (" residua" if args.residual else "")
         )
         if not args.inherit_hyperparameters:
             print(f"  iperparametri: non ereditati, ogni worker perturba i valori di "
@@ -1512,6 +1669,8 @@ def run_loop(
                   + (f", {arms.count(HP_ARM_FALLBACK)} dai valori di partenza (nessun "
                      f"genitore con metadati)" if HP_ARM_FALLBACK in arms else "")
                   + f"; {spread}", flush=True)
+
+        signer = start_signature_backfill(args, generation, signer)
 
         state.phase = "training"
         state.save(state_path)
@@ -1558,6 +1717,7 @@ def run_loop(
             state.phase = "idle"
             state.save(state_path)
 
+    stop_signature_backfill(signer)
     state.phase = "stopped"
     state.save(state_path)
 

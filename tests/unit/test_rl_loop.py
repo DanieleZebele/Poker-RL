@@ -708,6 +708,9 @@ def a_parent(**overrides):
         "style_jitter": 0.1,
         "belief_oracle": 0.0,
         "belief_oracle_iterations": 0,
+        # the network's shape, which every run's metadata carries (`network_shape`)
+        "hidden": 512,
+        "num_layers": 3,
     }
     values.update(overrides)
     return values
@@ -782,6 +785,57 @@ def test_a_probability_axis_is_capped_at_one():
     assert all(child.pool_top_share <= 1.0 for child in children)
     # Capped, not rejected: the x1.2 draw off 1.0 still lands, at exactly 1.0.
     assert any(child.pool_top_share == 1.0 for child in children)
+
+
+def test_the_network_shape_is_swept_inside_its_box():
+    """Width and depth move like any count axis, but stay in `_HP_BOUNDS`: parents are chosen
+    by rating and not by rating per CPU second, so nothing else would stop a lineage growing."""
+    children = [perturb_hyperparameters(a_parent(), random.Random(seed)) for seed in range(80)]
+    assert {child.hidden for child in children} == {410, 512, 614}
+    assert {child.num_layers for child in children} == {2, 3, 4}
+    low, high = loop_module._HP_BOUNDS["hidden"]
+    edge = [
+        perturb_hyperparameters(a_parent(hidden=value, num_layers=6), random.Random(seed))
+        for value in (low, high) for seed in range(40)
+    ]
+    assert all(low <= child.hidden <= high for child in edge)
+    assert {child.hidden for child in edge} >= {low, high}
+    assert all(child.num_layers <= loop_module._HP_BOUNDS["num_layers"][1] for child in edge)
+
+
+def test_with_inherited_weights_the_shape_is_held():
+    """Weights do not move between shapes: a step on them would turn every resume into a
+    run from scratch."""
+    held = frozenset(loop_module.SHAPE_AXES)
+    plan = hyperparameter_plan(
+        30, [a_parent()] * 15 + [None] * 15, a_start(), rng=random.Random(3), held=held,
+    )
+    assert {(hp.hidden, hp.num_layers) for hp in plan} == {(512, 3)}
+    assert len({hp.lr for hp in plan}) > 1  # the rest still moves
+
+
+def test_a_parent_of_the_other_trunk_gives_everything_but_its_shape():
+    """Three residual blocks are another network than three plain layers: a parent whose
+    trunks were of the other kind passes on its settings, and the shape starts from the
+    fleet's `[network]` instead."""
+    plain = a_parent(hidden=900, num_layers=5, lr=7e-4)  # no `residual`: a plain network
+    residual = a_parent(hidden=900, num_layers=5, lr=7e-4, settings={"residual": 1})
+    start = a_start(hidden=256, num_layers=2)
+    [from_plain] = hyperparameter_plan(1, [plain], start, rng=random.Random(0), residual=1,
+                                      multipliers=(1.0,))
+    [from_residual] = hyperparameter_plan(1, [residual], start, rng=random.Random(0), residual=1,
+                                         multipliers=(1.0,))
+    assert (from_plain.hidden, from_plain.num_layers, from_plain.lr) == (256, 2, 7e-4)
+    assert (from_residual.hidden, from_residual.num_layers) == (900, 5)
+    assert from_plain.arm == from_residual.arm == loop_module.HP_ARM_INHERITED
+
+
+def test_a_worker_builds_the_shape_its_plan_says(tmp_path, monkeypatch):
+    hp = replace(a_start(), hidden=614, num_layers=4)
+    command, _ = capture_launch(tmp_path, monkeypatch, hp=hp)
+    assert command[command.index("--hidden") + 1] == "614"
+    assert command[command.index("--num-layers") + 1] == "4"
+    assert command.count("--hidden") == command.count("--num-layers") == 1
 
 
 def test_a_count_axis_that_varies_varies_by_at_least_one():
@@ -1880,6 +1934,48 @@ def test_nothing_is_signalled_when_the_phase_is_off(tmp_path):
     wait_for_workers(processes, fill_stop=None, sleep=lambda _s: None)
 
     assert not (tmp_path / "state" / "FILL_STOP").exists()
+    assert not (tmp_path / "state" / "FILL_HOLD").exists()
+
+
+def test_the_hold_is_touched_at_every_poll_while_a_worker_is_still_working(tmp_path):
+    """The filling workers restart their deadline whenever the hold moves, so it must
+    move for as long as one worker of the generation is still training."""
+    from pokerlab.rl.phases import fill_hold_path
+
+    processes = fill_processes(tmp_path, 3, exits_after=3)
+    drain(processes[0][1])
+    stop = tmp_path / "state" / "FILL_STOP"
+    hold = fill_hold_path(stop)
+    seen = []
+
+    def sleep(_seconds):
+        # Removed after every look, so each True is a touch of that very poll.
+        seen.append(hold.exists())
+        hold.unlink(missing_ok=True)
+
+    wait_for_workers(processes, fill_stop=stop, sleep=sleep)
+
+    assert seen == [True, True, True]
+    assert not stop.exists()
+
+
+def test_the_hold_is_let_go_once_every_worker_is_only_filling(tmp_path):
+    """Nobody left to wait for: the stop flag goes up and the hold is no longer
+    touched, so a worker that missed the flag runs into its deadline."""
+    from pokerlab.rl.phases import fill_hold_path
+
+    processes = fill_processes(tmp_path, 2, exits_after=3)
+    for _worker, worker_dir, _process in processes:
+        drain(worker_dir)
+    stop = tmp_path / "state" / "FILL_STOP"
+    seen = []
+
+    wait_for_workers(
+        processes, fill_stop=stop, sleep=lambda _s: seen.append(fill_hold_path(stop).exists())
+    )
+
+    assert stop.exists()
+    assert seen == [False, False, False]
 
 
 def test_a_worker_that_died_is_still_reported(tmp_path):
@@ -2466,3 +2562,74 @@ def test_an_arena_superseded_by_a_newer_one_is_not_a_failure(tmp_path, monkeypat
     assert ran is True
     assert not list(global_dir.glob(f"{ARENA_REQUEST_FILENAME}*"))
     assert "piu' recente" in capsys.readouterr().out
+
+
+# ---- signatures for the pruning by diversity ----------------------------------------------
+
+
+class _FakeSigner:
+    def __init__(self, code=None):
+        self.code, self.terminated = code, False
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.terminated, self.code = True, -15
+
+    def wait(self, timeout=None):
+        return self.code
+
+    def kill(self):
+        self.code = -9
+
+
+def _signer_args(tmp_path, *flags):
+    probes = tmp_path / "probes.pkl"
+    probes.write_bytes(b"probes")
+    return loop_module.build_parser().parse_args([
+        "--config", "", "--diversity-probes", str(probes), "--log-dir", str(tmp_path / "logs"),
+        "--global-root", str(tmp_path / "ck"), "--global-dir", str(tmp_path / "ck/global"), *flags,
+    ])
+
+
+def test_the_supervisor_starts_signing_the_store_at_every_generation_one_process_at_a_time(tmp_path):
+    started = []
+
+    def popen(command, **kwargs):
+        started.append((command, kwargs["env"]))
+        return _FakeSigner()
+
+    args = _signer_args(tmp_path)
+    first = loop_module.start_signature_backfill(args, 7, None, popen=popen)
+    command, environment = started[0]
+    assert command[1:4] == ["-u", "-m", "pokerlab.rl.diversity"]
+    assert command[command.index("--root") + 1] == str(tmp_path / "ck")
+    assert command[command.index("--probes") + 1] == str(tmp_path / "probes.pkl")
+    assert environment["OMP_NUM_THREADS"] == "1"
+    assert (tmp_path / "logs" / "signatures-gen0007.log").is_file()
+
+    # Still running at the next generation: left alone, no second one.
+    assert loop_module.start_signature_backfill(args, 8, first, popen=popen) is first
+    assert len(started) == 1
+    # Finished: a new one.
+    first.code = 0
+    assert loop_module.start_signature_backfill(args, 9, first, popen=popen) is not first
+    assert len(started) == 2
+
+    # When the loop ends, one still running is stopped (its signatures are written atomically).
+    running = _FakeSigner()
+    loop_module.stop_signature_backfill(running)
+    assert running.terminated
+    loop_module.stop_signature_backfill(None)
+
+
+def test_no_signatures_are_computed_without_probes_or_without_the_population_passes(tmp_path):
+    def popen(*_args, **_kwargs):
+        raise AssertionError("nothing should be started")
+
+    assert loop_module.start_signature_backfill(_signer_args(tmp_path, "--no-global-elo"), 1, None,
+                                                popen=popen) is None
+    args = _signer_args(tmp_path)
+    args.diversity_probes = str(tmp_path / "missing.pkl")
+    assert loop_module.start_signature_backfill(args, 1, None, popen=popen) is None

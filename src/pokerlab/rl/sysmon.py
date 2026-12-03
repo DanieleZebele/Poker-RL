@@ -170,13 +170,16 @@ def read_cmdline(proc: Path, pid: int) -> str:
 
 
 def group_label(proc: Path, pid: int, comm: str) -> str:
-    """`w01` for a worker of the loop, `arena` for a benchmark arena, else the name."""
+    """`w01` for a worker of the loop, `arena` for a benchmark arena, `firme` for the
+    signature backfill (`diversity.main`), else the name."""
     cmdline = read_cmdline(proc, pid)
     match = WORKER_PATTERN.search(cmdline)
     if match:
         return f"w{match.group(1)}"
     if "benchmark_arena" in cmdline:
         return "arena"
+    if "pokerlab.rl.diversity" in cmdline:
+        return "firme"
     return comm
 
 

@@ -1355,3 +1355,60 @@ def test_without_the_probes_nothing_is_pruned(tmp_path):
                       diversity_probes=tmp_path / "missing.pkl",
                       on_skip=lambda path, why: skipped.append(why)) == (0, 0)
     assert len(list((root / "models").glob("*.pt"))) == 3 and "no probes" in skipped[0]
+
+
+def _signed_store(tmp_path, labels, *, signed, games=50):
+    """A store of `labels` (rated from 1900 down, `games` each) and the signatures of `signed` only."""
+    from pokerlab.rl import diversity
+
+    root = tmp_path / "checkpoints"
+    global_dir = root / "global"
+    for seed, label in enumerate(labels):
+        _make_checkpoint(root / f"models/{label}.pt", seed=seed)
+        write_member(global_dir, PoolMember(label=label, ref=f"models/{label}.pt", rating=1900 - 10 * seed,
+                                            games=games))
+    probes = _probes(tmp_path / "probes.pkl", hands=10)
+    diversity.backfill_signatures(
+        diversity.signature_dir(global_dir, probes), probes,
+        [(label, root / f"models/{label}.pt") for label in signed],
+        big_blind=100, starting_stack=10_000, limit=None,
+    )
+    return root, global_dir, probes
+
+
+def test_the_pruning_removes_the_fraction_of_every_eligible_model_signed_or_not(tmp_path, monkeypatch):
+    """Six eligible models, two of them not signed yet: half of six go (three), all chosen among the
+    signed. It used to be half of the signed ones (two), so a first prune of a store signed only
+    a little removed next to nothing."""
+    from pokerlab.rl import global_arena as arena
+
+    labels = ["top", "m0", "m1", "m2", "m3", "m4", "m5"]
+    root, global_dir, probes = _signed_store(tmp_path, labels, signed=labels[:5])
+    monkeypatch.setattr(arena, "SIGNATURES_PER_PRUNE", 0)  # the pass computes none of the missing
+    skipped = []
+    eliminated, deleted = arena._eliminate(
+        global_dir=global_dir, root=root, machine="host-a", lock_ttl=60, trigger_size=1,
+        eliminate_fraction=0.5, protect_percentile=0, protect_top=1, diversity_probes=probes,
+        on_skip=lambda path, why: skipped.append(why),
+    )
+    assert (eliminated, deleted) == (3, 3)
+    left = {p.stem for p in (root / "models").glob("*.pt")}
+    assert {"top", "m4", "m5"} <= left and len(left) == 4  # the unsigned and the protected stay
+    assert any("2 of 6 eligible models have no signature" in why for why in skipped)
+
+
+def test_a_model_the_pruning_cannot_lock_is_replaced_by_the_next_one(tmp_path):
+    """Three of the four eligible models are being rated (locked by another machine): the one due
+    goes all the same, the free one, whatever its place in the order."""
+    from pokerlab.rl.global_arena import _eliminate
+    from pokerlab.rl.global_store import acquire_locks
+
+    labels = ["top", "m0", "m1", "m2", "m3"]
+    root, global_dir, probes = _signed_store(tmp_path, labels, signed=labels)
+    assert acquire_locks(global_dir, ["m0", "m1", "m2"], machine="host-b", ttl=600)
+    eliminated, deleted = _eliminate(
+        global_dir=global_dir, root=root, machine="host-a", lock_ttl=60, trigger_size=1,
+        eliminate_fraction=0.25, protect_percentile=0, protect_top=1, diversity_probes=probes, on_skip=None,
+    )
+    assert (eliminated, deleted) == (1, 1)
+    assert sorted(p.stem for p in (root / "models").glob("*.pt")) == ["m0", "m1", "m2", "top"]

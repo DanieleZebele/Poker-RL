@@ -81,7 +81,7 @@ def parse_hyperparameters(line: str) -> dict[str, str] | None:
     return values or None
 
 
-# ---- the two file names the fill-in phase is coordinated by -----------------
+# ---- the file names the fill-in phase is coordinated by ---------------------
 #
 # Here for the same reason the stage names are: a worker writes one and its
 # supervisor writes the other, and a name that drifted between the two modules
@@ -96,10 +96,29 @@ def parse_hyperparameters(line: str) -> dict[str, str] | None:
 # worker is either gone or draining it creates `FILL_STOP_FILENAME` in its state
 # directory, which every worker polls between passes. Both are created and
 # deleted, never written to, so there is no partial-read problem and nothing to
-# parse; both live on the machine's *own* disk, never on the shared volume, so
-# two machines cannot stop each other's workers.
+# parse (the hold below is only touched); all three are this machine's own (its
+# state and work directories), never shared, so two machines cannot stop each
+# other's workers.
 FILL_DRAINING_FILENAME = "draining"
 FILL_STOP_FILENAME = "FILL_STOP"
+# The third file, beside the stop flag: the supervisor touches it at every poll
+# for as long as some worker of the generation is still doing its own work
+# (training, its passes), and stops once they are all done or filling. A filling
+# worker restarts its deadline whenever it sees the file's mtime move, so the cap
+# counts only from the moment nobody is left to wait for -- in practice from the
+# moment the supervisor died, since when they are all done it raises the stop flag
+# at once. Without it the cap ran from the moment a worker began filling, and with
+# runs of very different lengths (early stopping, 800 to 3,000 iterations) the
+# fast workers hit it and left their cores idle while the slow ones trained on.
+# Only the *change* of the mtime is read, never its value, so the clocks of the
+# NFS server and of the host never have to agree.
+FILL_HOLD_FILENAME = "FILL_HOLD"
+
+
+def fill_hold_path(stop_file):
+    """Where the supervisor's hold file sits: beside its stop flag, so a worker needs no
+    flag of its own to find it, and the two cannot end up in different places."""
+    return stop_file.with_name(FILL_HOLD_FILENAME)
 
 
 def marker(name: str) -> str:

@@ -149,8 +149,18 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   its rating is judged among the best of *its* shape. A parent that still turns out to have
   another shape (a hand-run `poker-train --resume`) is thrown away by the worker
   (`train.parent_shape_mismatch`, "parent has a different network ... starting from
-  scratch", `args.resume` turned off, so no sweep observation is written). The sweep does
-  not touch the shape.
+  scratch", `args.resume` turned off, so no sweep observation is written). **With
+  `inherit_weights` off (the fleet since 2026-11-26) the trunks' width and depth are sweep axes**
+  (`hidden`, `num_layers`, `train.SHAPE_AXES`, since 2026-12-02, the user's choice): a parent gives
+  only its settings, so it need not share the shape (`same_network_filter(None, ...)` checks only
+  the encoder, the feature version and the belief), and a step stays in `loop._HP_BOUNDS` (128-1024
+  wide, 1-6 deep) -- the one bounded axis, because parents are chosen by rating and not by rating
+  per CPU second, and a large model costs every worker that seats it as an opponent, which the
+  optimizer's cost term never sees. With weights inherited the shape is held (`held=`). The heads
+  and `residual` stay the fleet's. A parent whose trunks were of the other kind (residual or plain:
+  `train.trunk_residual`) gives every setting but its shape, which starts from `[network]`
+  (`hyperparameter_plan(residual=)`), and its observation leaves the shape out on both sides, a
+  step of 0 (`train.parent_step_axes`).
 - **One policy network, not one per street.** The street arrives as a one-hot
   input feature; there is a single policy trunk and head, and a single critic. Four independent per-street networks were explicitly rejected: preflop
   sees ~100% of decisions and the river 10-15%, so splitting the data four ways
@@ -887,14 +897,23 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   ~5 s after, on 8,000 hands with 24 forks and a CPU critic). What is left of the serial part of an
   iteration is the features' list-to-tensor conversion (twice: the critic's value and
   `build_batch`) and the unpickling of the forks' lists; see the compact-array note above.
-- **Study settings from the literature, off in the fleet** (2026-11-19; `poker-train` flags, studied in
-  `checkpoints/studies/policy_size/`, nothing in `config.toml` sets them):
+- **Settings from the literature** (2026-11-19; `poker-train` flags, studied in
+  `checkpoints/studies/policy_size/`; the last three are off in the fleet, nothing in `config.toml` sets them):
   - `--residual 1` (`PokerActorCritic(residual=)`, `ResidualBlock`): each trunk is a `Linear` into `hidden`,
     `num_layers` blocks `x + Linear(ReLU(Linear(LayerNorm(x))))` and a final LayerNorm (SimBa, Lee et al.
-    2025: with these a larger network pays, with a plain MLP it can hurt). Recorded in the checkpoint
+    2025: with these a larger network pays, with a plain MLP it can hurt), **the policy's and the critic's
+    alike**; the heads stay plain. Recorded in the checkpoint
     (`residual`, a fifth key of `PokerActorCritic.shape` and `checkpoint_shape`; a checkpoint without it is
     0) and part of what makes a parent the same network (`same_network_filter`, `parent_shape_mismatch`,
-    which take a shape without the key as plain).
+    which take a shape without the key as plain). **On in the fleet since 2026-12-02** (`[network]
+    residual = 1`, the user's choice, forwarded by `poker-loop` with the rest of `network_shape`). A
+    block has two `Linear`, so `num_layers` blocks are about twice the weights of as many plain layers
+    (512 x 1 block = 512 x 3 plain). **Cost, measured** (2026-12-02, one thread, version 5, median of 8
+    interleaved rounds on a loaded zebele): against 512 x 3 plain, residual 512 x 1 / x 2 / x 3 cost a
+    batch-1 forward 1.01 / 1.56 / 2.09x, a whole decision at the table (the belief and the engine
+    included) 1.01 / 1.03 / 1.16x, a PPO step of 10,000 decisions 0.96 / 1.52 / 2.07x. The rated passes
+    pay the decision's ratio; the update, serial in the parent while the hands are spread over the
+    forks, pays the step's.
   - `--dual-clip C` (`PPOConfig.dual_clip`, `ppo.clipped_objective`): with a negative advantage the
     surrogate is bounded below at `C * advantage` (Ye et al. 2020; AlphaHoldem's "trinal clip"), C > 1.
   - `--shrink-perturb B` (`PPOConfig.shrink_perturb`, `ppo.shrink_and_perturb`): after every step each
@@ -1366,7 +1385,8 @@ and run at the speed of one), organised into generations.
   page faults a second (thrashing), direct-reclaim stalls, the kernel's `oom_kill` counter,
   processes in `D` (hung I/O), then every child of the supervisor as a tree (`w01 it 734
   evaluation: 31 proc, pss 6.2 GB`: the worker, its forked copies, PSS summed so copy-on-write
-  pages count once, and the iteration and stage read off the tail of its log), the
+  pages count once, and the iteration and stage read off the tail of its log; `firme` is the
+  signature backfill), the
   supervisor, and the largest processes outside the tree. Below 15% available it writes every
   5 s. When `oom_kill` moves or a process is in `D`, the matching `dmesg` lines (OOM, "blocked
   for more than") are copied in. Every line is fsynced. **Why**: the slaves have no swap, and
@@ -1438,7 +1458,8 @@ and run at the speed of one), organised into generations.
   `--no-inherit-weights`; the fleet's setting since 2026-11-26, the user's choice). Every worker trains
   from scratch; a parent is still drawn (`inheritance_plan`, the same bands), but only among the final
   models of runs that also trained from scratch (`train.scratch_run_filter`: no snapshot, no run that
-  resumed; `run_resumed` reads `resumed`, or `parent_label` on older models) of the worker's network,
+  resumed; `run_resumed` reads `resumed`, or `parent_label` on older models) that read what the
+  worker's network reads (encoder, feature version, belief; any shape, which is a setting here),
   and the worker takes only its settings, perturbed as usual (`launch_worker` passes `--parent-label`,
   `--parent-checkpoint` and the ledger's `--parent-rating`, no `--resume`, no `--initial-rating`: the
   learner starts at the baseline). The sweep observation it writes is then `weights: scratch`, and its
@@ -1507,7 +1528,9 @@ and run at the speed of one), organised into generations.
     `--entropy-anneal-final`, `--entropy-anneal-iterations`) and how the styled opponents are
     drawn (`--style-share`, `--style-spread`, `--style-temperature-spread`, `--style-jitter`), and
     oracle guiding's share and length (`--belief-oracle`, a probability axis capped at 1, and
-    `--belief-oracle-iterations`, a count where 0 stays 0; since 2026-11-18): 22 axes. **`--style-scales` is held fixed**: it is the calibration of each style axis's unit
+    `--belief-oracle-iterations`, a count where 0 stays 0; since 2026-11-18), and the trunks'
+    width and depth (`--hidden`, `--num-layers`, since 2026-12-02; held when the weights are
+    inherited, bounded by `_HP_BOUNDS`): 24 axes. **`--style-scales` is held fixed**: it is the calibration of each style axis's unit
     (`style_calibration.py`), not a setting, and `--style-spread` already widens them all.
     An axis at 0 stays at 0 (a float times anything; the two annealing counts by
     `_HP_ZERO_IS_OFF_AXES`, where 0 is "off"), so a style share or an annealing switched off in
@@ -1542,8 +1565,9 @@ and run at the speed of one), organised into generations.
       lineage shrinks ~1.35% per generation with nothing opposing it but
       selection (a median lineage ends at `0.9865^60 = 0.44` of its start after 60
       generations). Accepted as it is.
-    - **Only two limits survive, and neither is a range.** A probability axis is
-      capped at 1.0 (`_HP_PROBABILITY_AXES`: `opponent_probability`,
+    - **Only two limits survive, and neither is a range** -- for every axis but the
+      network's shape, which stays in `_HP_BOUNDS` (see the shape note in the RL section). A
+      probability axis is capped at 1.0 (`_HP_PROBABILITY_AXES`: `opponent_probability`,
       `pool_top_share`, `style_share`), because a probability above 1 is not one and both reach
       code that would quietly do something odd with it. And a **count axis moves
       by at least 1** whenever the multiplier is not 1.0, floored at 1
@@ -1731,6 +1755,22 @@ and run at the speed of one), organised into generations.
     core when nobody is coming to release it (a supervisor killed
     mid-generation, a state directory that moved). Pinned by
     `test_the_cap_is_only_ever_expressed_in_minutes`.
+    **The cap counts only once nobody is left to wait for** (since 2026-12-01, the
+    user's request): while any worker of the generation is still doing its own
+    work, the supervisor touches `FILL_HOLD` beside the stop flag at every poll
+    (`phases.fill_hold_path`, `wait_for_workers`), and a filling worker that sees its
+    mtime move since its last look restarts the cap from now and never stops on it
+    (`run_elo_fill_in`, `_hold_beat`: only the change is read, so the NFS server's
+    clock and the host's need not agree). When they are all done the stop flag goes
+    up at once, so in practice the cap ends a worker only after its supervisor died.
+    Before, it ran from the moment a worker began filling, and with runs of 800 to
+    3,000 iterations (early stopping) the fast workers hit it (`config.toml` had
+    raised it to 1,000 minutes) and left their cores idle while the slow ones
+    trained on. The log says "altri worker ancora al lavoro, tetto sospeso" in
+    place of "tetto fra Xm" while it is held. The hold is removed with the stop
+    flag at the start of every generation. Pinned by
+    `test_the_deadline_waits_while_another_worker_is_still_training` and
+    `test_the_hold_is_touched_at_every_poll_while_a_worker_is_still_working`.
   - **The handshake, and the deadlock it exists to break.** A filling worker
     does not exit — it is waiting for its supervisor — and a supervisor that
     blocked on the worker's exit would wait for exactly that worker, each holding
@@ -1999,12 +2039,12 @@ and run at the speed of one), organised into generations.
       `--restore <file>` puts them back (`games` and `frozen` preserved).
       `--dry-run` plays and reports without writing.
 - **Pruning trigger: the real on-disk population reaches
-  `--global-trigger-size` (10,000).** That is the whole rule: whenever
-  `len(discover_population(...))` — the number of files in `checkpoints/models/`
+  `--global-trigger-size` (`config.toml`: 5,000; the code's default 10,000).** That is the whole
+  rule: whenever `len(discover_population(...))` — the number of files in `checkpoints/models/`
   (one per network) — is at or above the trigger at the end of a merge, a
-  pruning pass runs; after it removes ~a quarter of the eligible models the count
-  drops below the trigger, and it fires again when the backlog has grown back to
-  it. It is *not* keyed to how many models the ledger has rated (the ledger only
+  pruning pass runs. Each pass removes `global_eliminate_fraction` (10% in the file since
+  2026-11-30) of the eligible models, which takes the count below the trigger (5,000 -> ~4,500),
+  and it fires again when the backlog has grown back to it. It is *not* keyed to how many models the ledger has rated (the ledger only
   grows by the handful each pass samples, the real population is the whole
   backlog). Pruning is serialised by an exclusive `__prune__` lock (30-minute
   TTL) that stops two machines pruning — or admitting the same new benchmark
@@ -2016,8 +2056,9 @@ and run at the speed of one), organised into generations.
   fraction` of the *eligible* members, chosen by how alike they play, never by rating
   below the protected top (see "Pruning by diversity" below): the non-frozen ones outside the
   `--prune-protect-top` (100) best-rated whose `games` is at or
-  above the `--global-protect-percentile` (**25th**) of games played among the
-  models rated so far — never below it, since a rating built on a handful of
+  above the `--global-protect-percentile` of games played among the
+  models rated so far (`config.toml`: 0, so any model rated at all; the code's default the
+  25th) — never below it, since a rating built on a handful of
   games is not evidence. The percentile is low on purpose: eligibility is a
   *percentile of games*, so any draw that seats some models more often than
   others — and `tiered_draw` deliberately does — makes the well-played eligible
@@ -2026,9 +2067,11 @@ and run at the speed of one), organised into generations.
   percentile widens the eligible set; the accepted cost is that a pass removes
   more models, so prunes fire less often and bite harder. **There is no absolute
   minimum-games floor**; with nothing rated yet the percentile is undefined and
-  no pruning happens. Each doomed model is then locked individually and re-read
+  no pruning happens. **The count is the fraction of every eligible model**, signed or not
+  (it used to be of the signed ones only, so a store signed a little was barely pruned). Each
+  doomed model is then locked individually and re-read
   fresh, so one being rated at that moment is skipped rather than deleted from
-  under a merge. Every confirmed model has its `.pt` removed by
+  under a merge, and the next in the order goes in its place, so the count holds. Every confirmed model has its `.pt` removed by
   `delete_checkpoints` (resolved through a fresh `discover_all_copies()`, never
   through `ref`) and its member file removed. **Nothing is promoted to the
   benchmark by pruning** — see the next section.
@@ -2170,11 +2213,23 @@ rated, which left the store full of near-copies.
   the signatures is a dot product. A model of version 5 reads a probe with the table's memory empty.
   Signatures are written once per model under `global/signatures/<probes fingerprint>/` (a new
   probe file is a new directory: v1, 2,000 probes, was replaced the same day and never used by the
-  fleet) and computed by the prune itself for the models that lack one, at most
-  `SIGNATURES_PER_PRUNE` (300, ~1 s each) a pass; a model without one is neither removable nor a
-  neighbour that pass. Without the probe file nothing is pruned.
+  fleet). **Every supervisor signs the store at each generation, beside its workers**
+  (`loop.start_signature_backfill`: `python -m pokerlab.rl.diversity`, one thread, `nice` 10, log
+  `signatures-gen<N>.log`, the models in a random order so machines mostly sign different ones and
+  a signature another machine wrote meanwhile is skipped; one still running from an earlier
+  generation is left to finish, the loop's end stops it; ~0.9 GB while it runs). The prune signs
+  only what was published since, at most `SIGNATURES_PER_PRUNE` (300) and none started after
+  `PRUNE_SIGNATURE_SECONDS` (10 min), inside its 30-minute lock; a model without one is neither
+  removable nor a neighbour that pass, but still counts in how many go. Before 2026-11-30 only the
+  prune signed, 300 a pass: the first prune of a 5,000-model store would have removed 1% of ~300.
+  **A version-5 signature costs ~35 s on its own** (the belief at 10,000 probes) and ~1.5 s once the
+  beliefs are known: they come from the frozen belief network and encoder alone, never from the
+  policy, so `model_signature(beliefs_cache=)` computes them once per belief network
+  (`beliefs_key`, a digest of its weights and the encoder's) and every model on it reuses them
+  (measured: 20 models of the real store, versions 3 and 5 mixed, in 80 s with the first beliefs included). Without the probe file
+  nothing is pruned.
 - **Who goes** (`redundant_models`): `eliminate_fraction` of the eligible (outside the protected
-  top, games at or above the percentile, with a signature), one at a time the eligible model nearest
+  top, games at or above the percentile), chosen among those with a signature, one at a time the eligible model nearest
   to any other still standing, protected or not, the lower-rated when the nearest two are both
   eligible. No distance matrix is held (each model's nearest neighbour is found in blocks and again
   only when its neighbour goes), and above `MAX_NUMBERS` (50M) every model is read on one fixed

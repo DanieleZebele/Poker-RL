@@ -74,6 +74,7 @@ from pokerlab.rl.phases import (
     EVALUATION,
     FILL_DRAINING_FILENAME,
     SERIES,
+    fill_hold_path,
     hyperparameters_marker,
     marker,
     progress_marker,
@@ -792,7 +793,41 @@ REPORTED_AXES = (
     # Oracle guiding (feature version 5): how much of the true cards and over how many iterations.
     "belief_oracle",
     "belief_oracle_iterations",
+    # The trunks' width and depth: swept when the weights start from scratch (`SHAPE_AXES`).
+    "hidden",
+    "num_layers",
 )
+
+# The axes of the sweep that are the network's shape: the trunks' width and depth (the heads stay
+# the fleet's). Swept only when every worker trains from scratch (`inherit_weights` off), since
+# weights do not move between shapes; and a step on them is a step only between two trunks of the
+# same kind (`trunk_residual`): three residual blocks are another network than three plain layers.
+SHAPE_AXES = ("hidden", "num_layers")
+
+
+def trunk_residual(metadata: dict | None) -> int:
+    """Whether a run's trunks were residual (1) or plain (0), from its metadata: the top level
+    (`network_shape`), else the `settings` it resolved to, else 0 (a model published before the
+    setting existed is plain)."""
+    if not isinstance(metadata, dict):
+        return 0
+    settings = metadata.get("settings")
+    for source in (metadata, settings if isinstance(settings, dict) else {}):
+        value = source.get("residual")
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return 0
+
+
+def parent_step_axes(metadata: dict | None, residual: int) -> dict[str, float]:
+    """The axes a parent's settings are a step *from* for a run whose trunks are `residual`: its
+    recorded axes, without the shape when its trunks were of the other kind (the child's shape
+    then came from the fleet's `[network]`, not from a step on the parent's)."""
+    axes = recorded_axes(metadata)
+    if trunk_residual(metadata) != residual:
+        for axis in SHAPE_AXES:
+            axes.pop(axis, None)
+    return axes
 
 # Where the annealing curves start when neither a flag nor `config.toml` says,
 # shared by `poker-train` and `poker-loop`.
@@ -851,8 +886,8 @@ def add_network_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--residual", type=int, choices=(0, 1), default=0,
-        help="1: each trunk is a Linear, num_layers residual blocks and a LayerNorm (SimBa); "
-        "a study setting, the fleet's models are 0",
+        help="1: each trunk is a Linear, num_layers residual blocks and a LayerNorm (SimBa), "
+        "policy and critic alike; 0: num_layers plain layers. config.toml's [network] sets it",
     )
     parser.add_argument(
         "--dual-clip", type=float, default=0.0,
@@ -1070,7 +1105,7 @@ def scratch_run_filter() -> Callable[[str | Path], bool]:
 
 
 def same_network_filter(
-    shape: dict[str, int],
+    shape: dict[str, int] | None,
     equity: dict[str, int],
     feature_version: int = FEATURE_VERSION,
     belief_fingerprint: str | None = None,
@@ -1079,17 +1114,18 @@ def same_network_filter(
     the same trunk and head sizes, the same equity encoder, the same feature version and, at
     version 5, the same belief network (`belief_fingerprint`, None below it).
 
+    `shape` None accepts any trunk and head: what a parent is when only its settings are taken
+    (`inherit_weights` off), where the shape is an axis of the sweep and the inputs it reads
+    (encoder, version, belief) are what still has to match.
+
     A published checkpoint never changes, so what is read from one is remembered for the
     life of the process (the supervisor asks about every model of the store each
     generation, and a read is ~7 ms). A file that cannot be read or is not this build's
     is simply not a parent."""
-    shape = {"residual": 0, **shape}  # a shape given without it is a plain network
-    wanted = (
-        *(shape[key] for key in sorted(shape)),
-        tuple(sorted(equity.items())),
-        feature_version,
-        belief_fingerprint,
-    )
+    inputs = (tuple(sorted(equity.items())), feature_version, belief_fingerprint)
+    if shape is not None:
+        shape = {"residual": 0, **shape}  # a shape given without it is a plain network
+        wanted_shape = tuple(shape[key] for key in sorted(shape))
 
     def accepts(path: str | Path) -> bool:
         key = str(path)
@@ -1099,14 +1135,19 @@ def same_network_filter(
                 check_compatible(checkpoint, key)
                 found = checkpoint_shape(checkpoint)
                 _NETWORK_OF[key] = (
-                    *(found[name] for name in sorted(found)),
-                    tuple(sorted(checkpoint["equity"].items())),
-                    checkpoint["feature_version"],
-                    (checkpoint.get("belief") or {}).get("fingerprint"),
+                    tuple(found[name] for name in sorted(found)),
+                    (
+                        tuple(sorted(checkpoint["equity"].items())),
+                        checkpoint["feature_version"],
+                        (checkpoint.get("belief") or {}).get("fingerprint"),
+                    ),
                 )
             except Exception:  # noqa: BLE001 - torch raises whatever the mount felt like
                 _NETWORK_OF[key] = None
-        return _NETWORK_OF[key] == wanted
+        network = _NETWORK_OF[key]
+        if network is None or network[1] != inputs:
+            return False
+        return shape is None or network[0] == wanted_shape
 
     return accepts
 
@@ -1227,6 +1268,11 @@ def record_sweep_observation(
     if not (args.parent_label and parent_settings and (args.resume or args.parent_checkpoint)):
         return
     settings = recorded_axes(run_metadata(args))
+    # A shape the parent gave no step on (trunks of the other kind, `parent_step_axes`) is left
+    # out on both sides, which the optimizer reads as a step of 0, not as a child to drop.
+    for axis in SHAPE_AXES:
+        if axis not in parent_settings:
+            settings.pop(axis, None)
     try:
         write_observation(
             args.global_dir,
@@ -1278,10 +1324,14 @@ def record_sweep_observation(
 # The safety cap is expressed in **minutes only** -- a
 # maximum number of passes would be a cap on work, and what actually has to be
 # bounded is how long a worker can hold its core while its supervisor waits.
-# 150 minutes is the order of one generation, so a worker that never hears from
-# its supervisor (a supervisor killed mid-generation, a state directory that
-# moved) stops within about the time the generation would have taken anyway
-# rather than filling forever.
+# **It counts only once nobody is left to wait for**: while some worker of the
+# generation is still training, its supervisor keeps touching the hold file
+# (`phases.fill_hold_path`) and every sight of it moving restarts the cap. Before
+# that, the cap ran from the moment a worker began filling, and the fast workers of
+# a generation whose runs stop anywhere between 800 and 3,000 iterations hit it and
+# idled while the slow ones trained on. So the cap is now only for a worker that
+# never hears from its supervisor again (killed mid-generation, a state directory
+# that moved): it stops 150 minutes after the last sign of life.
 DEFAULT_FILL_DEADLINE_MINUTES = 150
 # **Ten sessions a pass, against the usual ~55 models drawn.** The end-of-run
 # pass is `DEFAULT_GLOBAL_SESSIONS` (100) sessions; a fill-in pass is a unit
@@ -1300,7 +1350,9 @@ def run_elo_fill_in(args, mix) -> tuple[int, int]:
     Returns `(passes, sessions)`. Stops on the first of: the supervisor's stop
     flag (checked between passes, so a pass in progress always finishes), the
     deadline, or a pass that plays nothing at all -- a store too small to seat a table would otherwise
-    spin.
+    spin. **The deadline is held while the generation is still working**: whenever
+    the supervisor's hold file has moved since the last look (it touches it at every
+    poll while some worker is still training), the deadline starts again from now.
 
     **Pruning is off and the draw is biased, and the two go together.** These
     passes lift `trigger_size` to `NO_PRUNE_TRIGGER` and draw through
@@ -1322,7 +1374,10 @@ def run_elo_fill_in(args, mix) -> tuple[int, int]:
     scratch.mkdir(parents=True, exist_ok=True)
     draining = scratch / FILL_DRAINING_FILENAME
     stop_file = Path(args.fill_stop_file) if args.fill_stop_file else None
-    deadline = time.monotonic() + max(0.0, args.fill_deadline_minutes) * 60.0
+    hold_file = fill_hold_path(stop_file) if stop_file is not None else None
+    cap_seconds = max(0.0, args.fill_deadline_minutes) * 60.0
+    deadline = time.monotonic() + cap_seconds
+    last_beat = _hold_beat(hold_file)
 
     announce(ELO_FILL)
     # Written *before* the first pass, so the supervisor learns this worker is
@@ -1331,8 +1386,19 @@ def run_elo_fill_in(args, mix) -> tuple[int, int]:
     draining.touch()
     passes = sessions = 0
     try:
-        while time.monotonic() < deadline:
+        while True:
             if stop_file is not None and stop_file.exists():
+                break
+            # The only thing read is whether the hold moved since the last look: a
+            # moved hold means another worker is still training, and the cap starts
+            # again from now. Its mtime is the NFS server's clock, never compared
+            # with this host's.
+            beat = _hold_beat(hold_file)
+            held = beat is not None and beat != last_beat
+            if held:
+                last_beat = beat
+                deadline = time.monotonic() + cap_seconds
+            elif time.monotonic() >= deadline:
                 break
             # Re-read every pass: the previous one just moved the ratings the
             # bias is computed from, and other machines moved them too.
@@ -1369,7 +1435,8 @@ def run_elo_fill_in(args, mix) -> tuple[int, int]:
             # (see `monitor.format_finishing_line`).
             print(
                 f"riempimento elo: passata {passes}, {sessions} sessioni giocate, "
-                f"tetto fra {max(0, round(remaining / 60))}m",
+                + ("altri worker ancora al lavoro, tetto sospeso" if held
+                   else f"tetto fra {max(0, round(remaining / 60))}m"),
                 flush=True,
             )
     except Exception as exc:  # noqa: BLE001 - the run is already complete and
@@ -1383,6 +1450,17 @@ def run_elo_fill_in(args, mix) -> tuple[int, int]:
         draining.unlink(missing_ok=True)
     print(f"riempimento elo: {passes} passate, {sessions} sessioni giocate")
     return passes, sessions
+
+
+def _hold_beat(hold_file: Path | None) -> int | None:
+    """The hold file's mtime in nanoseconds, or None when there is none (no supervisor, or
+    it has not touched the file yet). Only compared with an earlier reading of itself."""
+    if hold_file is None:
+        return None
+    try:
+        return hold_file.stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def _prepare_collector_copy(seed: int) -> None:
@@ -1982,7 +2060,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--fill-deadline-minutes", type=float, default=DEFAULT_FILL_DEADLINE_MINUTES,
-        help="hard cap on the phase, in minutes; the only cap there is",
+        help="cap on the phase, in minutes, counted from the last moment the supervisor "
+        "said some worker of the generation was still working (the hold file beside "
+        "--fill-stop-file); the only cap there is",
     )
     parser.add_argument(
         "--fill-sessions", type=int, default=DEFAULT_FILL_SESSIONS,
@@ -2156,8 +2236,11 @@ def main() -> None:
     elif args.parent_label and args.parent_checkpoint is not None:
         # The parent's settings without its weights (`poker-loop` with inherit_weights off):
         # read for the step the sweep log will report, with the parent's rating in the ledger
-        # when this run started as the other half of the gain. No rating, no observation.
-        parent_settings = recorded_axes(parent_run_metadata(args.parent_checkpoint))
+        # when this run started as the other half of the gain. No rating, no observation. A
+        # parent with trunks of the other kind gave no shape: this run's came from `[network]`.
+        parent_settings = parent_step_axes(
+            parent_run_metadata(args.parent_checkpoint), getattr(args, "residual", 0)
+        )
         if args.parent_rating is not None and math.isfinite(args.parent_rating):
             parent_rating = float(args.parent_rating)
         else:

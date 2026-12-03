@@ -64,3 +64,120 @@ def test_a_subset_of_the_probes_keeps_the_choice():
     subset = diversity.probe_subset(models=4, probes=50, bins=11, limit=4 * 11 * 25)
     cut = [signature[subset] for signature in signatures]
     assert redundant_models(labels, cut, removable=removable, count=2, ratings=ratings) == exact
+
+
+# ---- computing signatures -----------------------------------------------------------------
+
+
+def _probe_list(hands: int = 4):
+    """Decisions of a few four-handed hands of random players, past the preflop too."""
+    import random
+
+    from support import make_random_legal_bot
+
+    from pokerlab.engine.config import GameConfig
+    from pokerlab.engine.table import Table
+    from pokerlab.players.base import Player
+
+    kept = []
+
+    class Keep(Player):
+        def __init__(self, seat):
+            super().__init__(f"p{seat}", f"p{seat}")
+            self.bot = make_random_legal_bot(f"p{seat}", rng=random.Random(seat))
+
+        def act(self, observation, legal):
+            kept.append((observation, list(legal)))
+            return self.bot.act(observation, legal)
+
+    table = Table(GameConfig(4, 10_000, 50, 100), [Keep(seat) for seat in range(4)], rng=random.Random(3))
+    for _ in range(hands):
+        table.stacks = [10_000] * 4
+        table.play_hand()
+    return kept
+
+
+def test_a_version_5_signature_is_the_same_with_the_beliefs_kept_and_they_are_kept_per_belief_network():
+    """The beliefs come from the belief network and the encoder alone: a model that shares them
+    (another policy) reads them from the cache, and gets what it would compute itself; a model on
+    another belief network has a key of its own."""
+    torch = pytest.importorskip("torch")
+    import copy
+
+    from support import tiny_belief_model
+
+    probes = _probe_list()
+    torch.manual_seed(0)
+    model = tiny_belief_model(hidden=16, num_layers=1)
+    sibling = copy.deepcopy(model)
+    with torch.no_grad():
+        for parameter in sibling.trunk.parameters():
+            parameter.add_(0.3 * torch.randn_like(parameter))
+    stranger = tiny_belief_model(hidden=16, num_layers=1)
+
+    def signature(m, cache=None):
+        return diversity.model_signature(m, probes, big_blind=100, starting_stack=10_000, beliefs_cache=cache)
+
+    cache: dict = {}
+    assert np.allclose(signature(model, cache), signature(model), atol=1e-6)
+    assert len(cache) == 1 and len(next(iter(cache.values()))) == len(probes)
+    assert np.allclose(signature(sibling, cache), signature(sibling), atol=1e-6)
+    assert len(cache) == 1  # the same belief network: nothing computed again
+    assert not np.allclose(signature(sibling), signature(model), atol=1e-3)  # another policy all the same
+    assert diversity.beliefs_key(stranger) != diversity.beliefs_key(model)
+    assert np.allclose(signature(stranger, cache), signature(stranger), atol=1e-6)
+    assert len(cache) == 2
+    assert diversity.beliefs_key(object()) is None
+
+
+def _store(tmp_path, labels):
+    torch = pytest.importorskip("torch")
+    from support import tiny_model
+
+    from pokerlab.rl.ppo import save_checkpoint
+
+    paths = []
+    for seed, label in enumerate(labels):
+        path = tmp_path / "models" / f"{label}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.manual_seed(seed)
+        save_checkpoint(path, tiny_model(hidden=8, num_layers=1))
+        paths.append((label, path))
+    probes = tmp_path / "probes.pkl"
+    diversity.save_probes(_probe_list(), probes)
+    return paths, probes
+
+
+def test_the_backfill_skips_what_another_process_signed_meanwhile_and_stops_at_its_limits(tmp_path):
+    candidates, probes = _store(tmp_path, ["a", "b", "c", "d"])
+    directory = tmp_path / "signatures"
+    written = []
+
+    def sign_b_too(label):
+        # Another machine signs b while this one is busy with a: it must not be computed twice.
+        written.append(label)
+        if label == "a":
+            diversity.save_signature(directory, "b", np.zeros((3, 11), dtype=np.float32))
+
+    count = diversity.backfill_signatures(directory, probes, candidates, big_blind=100,
+                                          starting_stack=10_000, limit=2, on_written=sign_b_too)
+    assert count == 2 and written == ["a", "c"]  # b was skipped, and the limit counts what was tried
+    assert np.load(directory / "b.npy").shape == (3, 11)  # b untouched
+    assert not list(directory.glob(".*partial*"))
+
+    ticks = iter([0.0, 100.0])  # the start, then a first check already past the deadline
+    assert diversity.backfill_signatures(directory, probes, candidates, big_blind=100, starting_stack=10_000,
+                                         limit=None, seconds=50.0, clock=lambda: next(ticks)) == 0
+
+
+def test_the_backfill_command_signs_every_model_of_the_store(tmp_path, capsys):
+    _candidates, probes = _store(tmp_path, ["x", "y", "z"])
+    global_dir = tmp_path / "global"
+    assert diversity.main(["--root", str(tmp_path), "--global-dir", str(global_dir),
+                           "--probes", str(probes), "--seed", "1"]) == 0
+    directory = diversity.signature_dir(global_dir, probes)
+    assert sorted(p.stem for p in directory.glob("*.npy")) == ["x", "y", "z"]
+    out = capsys.readouterr().out
+    assert "3 senza firma" in out and "fatto, 3 calcolate" in out
+    assert diversity.main(["--root", str(tmp_path), "--global-dir", str(global_dir),
+                           "--probes", str(tmp_path / "missing.pkl")]) == 0

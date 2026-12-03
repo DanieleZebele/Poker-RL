@@ -1207,9 +1207,13 @@ def _apply_session(
         release_locks(global_dir, labels)
 
 
-# Signatures a prune computes for the models that lack one (`rl/diversity.py`), ~1 s each, so a
-# pass stays well inside its lock; the rest are computed by the next ones.
+# Signatures a prune computes for the models that lack one (`rl/diversity.py`), ~1.5 s each (a
+# version-5 one ~35 s for the first of a belief network), and never any started after
+# `PRUNE_SIGNATURE_SECONDS`, so a pass stays well inside its lock (`PRUNE_LOCK_SECONDS`, 30
+# minutes). The store is signed by each supervisor's backfill while its workers train
+# (`diversity.main`); this only catches the models published since.
 SIGNATURES_PER_PRUNE = 300
+PRUNE_SIGNATURE_SECONDS = 600.0
 
 
 def _eliminate(
@@ -1238,9 +1242,16 @@ def _eliminate(
     whatever they play; the others are *eligible* once their `games` reach the
     `protect_percentile` of games played; `eliminate_fraction` of the eligible go, one at a
     time the one whose play is nearest to any other model still standing (protected or not),
-    the lower-rated when the nearest two are both eligible. A model with no signature on the
-    probes yet (computed here, at most `SIGNATURES_PER_PRUNE` a pass) is neither eligible nor a
-    neighbour this time. Without the probes file nothing is pruned.
+    the lower-rated when the nearest two are both eligible. Without the probes file nothing is
+    pruned.
+
+    **The count is the fraction of every eligible model**, signed or not: a model with no
+    signature on the probes yet (computed here within `SIGNATURES_PER_PRUNE` and
+    `PRUNE_SIGNATURE_SECONDS`) cannot be chosen or be a neighbour this time, but it does not shrink
+    how many go (it used to: with the signatures computed only here, a first prune of 5,000 models
+    would have removed 1% of the ~300 it had signed). A chosen model that cannot be locked (being
+    rated right now) or is frozen meanwhile is replaced by the next in the order, so the count
+    holds unless the signed candidates run out, which is reported through `on_skip`.
     """
     none = (0, 0)
     if not acquire_locks(global_dir, [PRUNE_LOCK], machine=machine, ttl=PRUNE_LOCK_SECONDS):
@@ -1269,6 +1280,10 @@ def _eliminate(
             return none
         games_threshold = interpolated_percentile(rated_games, protect_percentile)
         protected = {m.label for m in store[:protect_top]}
+        eligible = [m.label for m in store if m.label not in protected and m.games >= games_threshold]
+        count = round(len(eligible) * eliminate_fraction)
+        if count <= 0:
+            return none
 
         from pokerlab.rl.diversity import (
             backfill_signatures,
@@ -1284,6 +1299,7 @@ def _eliminate(
         backfill_signatures(
             directory, probes, [(m.label, paths[m.label]) for m in store],
             big_blind=mix.big_blind, starting_stack=mix.starting_stack, limit=SIGNATURES_PER_PRUNE,
+            seconds=PRUNE_SIGNATURE_SECONDS,
             on_skip=(lambda label, why: on_skip(paths[label], why)) if on_skip is not None else None,
         )
         subset = None
@@ -1295,29 +1311,35 @@ def _eliminate(
             subset = probe_subset(len(store), probes_count, bins)
         signatures = load_signatures(directory, [m.label for m in store], subset)
         labels = [m.label for m in store if m.label in signatures]
-        removable = {
-            m.label for m in store
-            if m.label in signatures and m.label not in protected and m.games >= games_threshold
-        }
-        doomed_labels = redundant_models(
+        removable = {label for label in eligible if label in signatures}
+        unsigned = len(eligible) - len(removable)
+        if unsigned and on_skip is not None:
+            on_skip(directory, f"{unsigned} of {len(eligible)} eligible models have no signature yet: "
+                               "not removable this pass")
+        # Longer than the count, so a model that cannot be taken is replaced by the next: the
+        # order is a greedy one, so the first `count` of a longer list are the same models.
+        order = redundant_models(
             labels,
             [signatures[label] for label in labels],
             removable=removable,
-            count=round(len(removable) * eliminate_fraction),
+            count=min(len(removable), 2 * count + 10),
             ratings={m.label: m.rating for m in store},
         )
-        doomed = [registry.members[label] for label in doomed_labels]
 
         held: list[str] = []
         confirmed: list[PoolMember] = []
         try:
-            for member in doomed:
-                if not acquire_locks(global_dir, [member.label], machine=machine, ttl=lock_ttl):
-                    continue  # being rated right now: leave it for the next pass
-                held.append(member.label)
-                fresh = read_member(global_dir, member.label)
+            for label in order:
+                if len(confirmed) >= count:
+                    break
+                if not acquire_locks(global_dir, [label], machine=machine, ttl=lock_ttl):
+                    continue  # being rated right now: the next in the order goes instead
+                held.append(label)
+                fresh = read_member(global_dir, label)
                 if fresh is not None and not fresh.frozen:
                     confirmed.append(fresh)
+            if len(confirmed) < count and on_skip is not None:
+                on_skip(directory, f"only {len(confirmed)} of the {count} models due could be removed")
             if not confirmed:
                 return none
 
