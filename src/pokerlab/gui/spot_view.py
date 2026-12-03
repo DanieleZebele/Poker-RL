@@ -428,6 +428,8 @@ class SpotFrame(ttk.Frame):
         self._last_dealer: int | None = None  # client seat of the button last seen
         self._seat_states: dict[int, str] = {}  # chair -> state, from the last reading
         self._seating_read = False  # whether the seats have been taken off the screen yet
+        # Client seats waiting for the big blind (seated, not dealt this hand): left out.
+        self._waiting_seats: set[int] = set()
         # Whether the hand on screen was seen from its start (a hand boundary). The first
         # one after the screen is opened usually was not -- it was joined midway, its early
         # actions never read -- so it is not counted in the statistics.
@@ -1253,6 +1255,7 @@ class SpotFrame(ttk.Frame):
         self._seat_states = {}
         self._empty_readings = {}
         self._seating_read = False
+        self._waiting_seats = set()
         self._hand_start_seen = False
         self._screen_stacks = {}
         self._stacks_from_screen = set()
@@ -1324,6 +1327,13 @@ class SpotFrame(ttk.Frame):
                 chair_for_client_seat(self.table_size, seat): state for seat, state in reading.seats.items()
             }
             self._note_players_leaving()
+            if (change.new_hand or change.dealer is not None) and not first_reading:
+                # Players waiting for the big blind are not dealt: not counted this hand.
+                from pokerlab.gui.screen_reader import waiting_seats
+
+                dealer = change.dealer if change.dealer is not None else self._last_dealer
+                self._waiting_seats = waiting_seats(
+                    reading.seats, reading.bets, reading.hole, dealer, reading.board)
             # Who sits where changes only between hands: applied mid-hand it would
             # wipe the actions being entered every time someone stood up. The one
             # exception is a player in sit-out whose blind shows up only after the
@@ -1584,7 +1594,8 @@ class SpotFrame(ttk.Frame):
             return False
         return any(
             chair_for_client_seat(self.table_size, seat) not in self.layout.chairs
-            for seat in seated_seats(reading.seats, reading.bets, antes=self._has_ante())
+            for seat in seated_seats(
+                reading.seats, reading.bets, antes=self._has_ante(), waiting=self._waiting_seats)
         )
 
     def _apply_seating(self, seats: dict[int, str], bets: dict[int, float] | None = None) -> bool:
@@ -1597,7 +1608,7 @@ class SpotFrame(ttk.Frame):
         from pokerlab.vision.labels import SEAT_EMPTY
 
         self._seating_read = True
-        seated = seated_seats(seats, bets, antes=self._has_ante())
+        seated = seated_seats(seats, bets, antes=self._has_ante(), waiting=self._waiting_seats)
         moved = False
         for seat, state in seats.items():
             chair = chair_for_client_seat(self.table_size, seat)

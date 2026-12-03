@@ -255,6 +255,14 @@ class CardRecognizer:
         self.examples = examples
         self._glyphs = np.stack([e.reading.glyph for e in examples])
         self._covered: dict[int, np.ndarray] = {}
+        # A hand's rank is the same height in every labelled crop (29-32 px): what a glyph shows of it
+        # tells how much of its bottom something lies over, also when it lies over both cards (the
+        # SMALL BLIND pill), where the two glyphs are no reference for each other.
+        heights = [
+            e.reading.mask.shape[0] for e in examples
+            if e.reading.mask is not None and e.source.startswith(HOLE_CARDS)
+        ]
+        self.full_height: float | None = float(np.median(heights)) if len(heights) >= 4 else None
 
     def match(self, reading: SlotReading, covered: float | None = None) -> Match:
         """`covered`: the share of the glyph's height that shows, when something (the client's
@@ -277,10 +285,10 @@ class CardRecognizer:
                 return -1.0
             return min(m.rank_score for m in matches)
 
-        best = self.recognize(image, HOLE_CARDS)
+        best = self.recognize(image, HOLE_CARDS, absolute=False)
         cut = find_hand_cut(image)
         if cut is not None:
-            other = self.recognize(image, HOLE_CARDS, cut)
+            other = self.recognize(image, HOLE_CARDS, cut, absolute=False)
             if weakest(other) > weakest(best):
                 return other
         return best
@@ -302,10 +310,13 @@ class CardRecognizer:
             self._covered[key] = np.stack(vectors)
         return self._covered[key]
 
-    def recognize(self, image: np.ndarray, zone: str, hand_cut: float | None = None) -> list[Match]:
+    def recognize(
+        self, image: np.ndarray, zone: str, hand_cut: float | None = None, absolute: bool = True,
+    ) -> list[Match]:
         """The cards in a crop, left to right, empty slots left out.
 
-        Hole cards are two or none: one readable half alone means the hand is
+        `absolute`: judge a covered rank against the height of one in the hand's crops (your own
+        hand; a showdown's cards are drawn smaller). Hole cards are two or none: one readable half alone means the hand is
         not really on screen (mid-animation, say), so it reads as none."""
         matches = []
         readings = []
@@ -317,7 +328,7 @@ class CardRecognizer:
                 continue
             readings.append(reading)
         for index, reading in enumerate(readings):
-            matches.append(self.match(reading, _covered_share(readings, index, zone)))
+            matches.append(self.match(reading, _covered_share(readings, index, zone, self.full_height if absolute else None)))
         if zone == HOLE_CARDS and len(matches) != 2:
             return []
         return matches
@@ -326,12 +337,26 @@ class CardRecognizer:
 # Both ranks of a hand are the same height (right/left 0.94-1.03 on the labelled crops); a glyph
 # under this share of the left one has had its bottom covered by the action button.
 COVERED_BELOW = 0.85
+# Against the height a rank has in the labelled crops (29-32 px, so 0.97-1.07 of the median) the
+# line can sit higher: 27 px of 30 is a glyph with its foot under a pill.
+COVERED_BELOW_FULL = 0.95
 
 
-def _covered_share(readings: list[SlotReading], index: int, zone: str) -> float | None:
+def _covered_share(
+    readings: list[SlotReading], index: int, zone: str, full_height: float | None = None,
+) -> float | None:
     """How much of its height the glyph at `index` shows if it is covered, else None. Only the
-    hand has a reference (its left card, which the button does not reach)."""
-    if zone != HOLE_CARDS or index == 0 or len(readings) != 2:
+    hand has a reference: the height a rank has in the labelled crops when known (a pill can
+    cover both cards), else its left card, which the action button does not reach."""
+    if zone != HOLE_CARDS or len(readings) != 2:
+        return None
+    if full_height:
+        own = readings[index].mask
+        if own is None:
+            return None
+        share = own.shape[0] / full_height
+        return share if share < COVERED_BELOW_FULL else None
+    if index == 0:
         return None
     reference, own = readings[0].mask, readings[index].mask
     if reference is None or own is None:

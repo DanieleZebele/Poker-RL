@@ -1234,6 +1234,7 @@ def test_opponents_cards_at_a_showdown_are_saved_a_few_frames_a_seat_and_hand(mo
     from pokerlab.gui import screen_reader
     from pokerlab.vision import recognize
 
+    monkeypatch.setattr(screen_reader, "MAX_SHOWDOWN_FRAMES", 600)
     monkeypatch.setattr(recognize, "load_dataset", lambda folder=None: [])
     reader = screen_reader.ScreenReader(crops_dir=tmp_path / "crops")
     frame = np.full((60, 90, 3), 120, np.uint8)

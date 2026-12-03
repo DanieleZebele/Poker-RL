@@ -87,7 +87,9 @@ MAX_SUSPECTS = 300
 # per seat and hand (the cards turn over with an animation, so a few frames), and per run.
 SHOWDOWN_FRAMES_PER_SEAT = 3
 SHOWDOWN_FRAME_GAP_SECONDS = 0.8
-MAX_SHOWDOWN_FRAMES = 600
+# 0 = no frames saved: the 160 kept (2026-12-03) were checked by eye, none read wrong (the misses are
+# refused, never accepted), so more of the same teach nothing; raise it to collect again.
+MAX_SHOWDOWN_FRAMES = 0
 # A try at reading them with the hand's recogniser is named in the file only above this score.
 SHOWDOWN_READ_SCORE = 0.7
 # What a showdown hand needs to be trusted (and so used by the spot's memory of the players):
@@ -662,7 +664,35 @@ def sit_out_blinds(seats: dict[int, str], bets: dict[int, float] | None) -> set[
     }
 
 
-def seated_seats(seats: dict[int, str], bets: dict[int, float] | None = None, *, antes: bool = False) -> set[int]:
+def waiting_seats(
+    seats: dict[int, str], bets: dict[int, float] | None, hole: list[str] | None, dealer: int | None,
+    board: list[str] | None = None,
+) -> set[int]:
+    """The players waiting for the big blind to join: seated, but not dealt in.
+
+    They show no sit-out label, and from one picture they look like a player who
+    folded ("fuori") -- but read at the start of a hand, with your cards just dealt
+    and nobody having acted, a player with no cards is not in it. They are not dealt,
+    pay no blind and must not be counted: left at the table, the engine dealt them
+    in, asked them to act or gave them the small blind. Only meaningful preflop, with
+    your hole cards on screen and at least one opponent holding cards; never the
+    dealer's seat (the button is in front of someone) nor a seat with chips in front."""
+    from pokerlab.vision.labels import SEAT_IN_HAND, SEAT_OUT
+
+    if not hole or board or not seats:
+        return set()
+    if not any(state == SEAT_IN_HAND for seat, state in seats.items() if seat != 0):
+        return set()
+    return {
+        seat for seat, state in seats.items()
+        if state == SEAT_OUT and seat != 0 and seat != dealer and (bets or {}).get(seat, 0.0) <= 0
+    }
+
+
+def seated_seats(
+    seats: dict[int, str], bets: dict[int, float] | None = None, *, antes: bool = False,
+    waiting: set[int] | frozenset[int] = frozenset(),
+) -> set[int]:
     """The client seats to put at the table: everyone but empty seats and
     players sitting out. A folded player is still at the table (only out of
     this hand), and from one picture "out, folded" and "out, waiting to join"
@@ -676,7 +706,7 @@ def seated_seats(seats: dict[int, str], bets: dict[int, float] | None = None, *,
     seated = {seat for seat, state in seats.items() if state not in (SEAT_EMPTY, SEAT_SIT_OUT)}
     if antes:
         seated |= {seat for seat, state in seats.items() if state == SEAT_SIT_OUT}
-    return seated | sit_out_blinds(seats, bets)
+    return (seated | sit_out_blinds(seats, bets)) - set(waiting)
 
 
 def ante_from_pot(seats: dict[int, str], pot: float | None, board: list | None) -> float | None:
