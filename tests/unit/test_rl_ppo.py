@@ -1392,6 +1392,53 @@ def test_refreshing_the_opponents_changes_who_fills_the_seats_from_the_next_tabl
     assert isinstance(trainer._pool, OpponentPool)
 
 
+def test_the_hands_of_an_iteration_are_split_into_even_blocks_with_no_small_leftover():
+    from pokerlab.rl.train import hand_blocks
+
+    assert hand_blocks(67_600, 10_000) == [9_658] + [9_657] * 6
+    assert hand_blocks(20_800, 10_000) == [6_934, 6_933, 6_933]
+    assert hand_blocks(20_000, 10_000) == [10_000, 10_000]
+    assert hand_blocks(9_000, 10_000) == [9_000]
+    assert hand_blocks(9_000, 0) == [9_000]
+    for total, block in [(67_600, 10_000), (10, 4), (7, 1), (101, 50)]:
+        blocks = hand_blocks(total, block)
+        assert sum(blocks) == total and max(blocks) <= block and max(blocks) - min(blocks) <= 1
+
+
+def test_the_pool_is_drawn_again_before_every_block_of_hands_but_the_runs_first(tmp_path):
+    trainer = SelfPlayTrainer(
+        fixed_mix(3), TrainConfig(hands_per_iteration=10, table_hands=5, pool_refresh_hands=4),
+        registry=registry_with_models(tmp_path, 2), **tiny_parts(hidden=32, num_layers=1),
+    )
+    others = [registry_with_models(tmp_path / f"other{n}", 2) for n in range(2)]
+    played: list[tuple[int, object]] = []
+    collect = trainer._collector.collect
+
+    def recording_collect(num_hands, **kwargs):
+        played.append((num_hands, trainer._registry))
+        return collect(num_hands, **kwargs)
+
+    trainer._collector.collect = recording_collect
+    refreshes = []
+
+    def refresh():
+        registry = others[len(refreshes) % 2]
+        refreshes.append(registry)
+        trainer.refresh_opponents(registry_opponents(registry, fixed_mix(3)), registry)
+
+    assert trainer.train_iteration(refresh)["decisions"] > 0
+    assert [hands for hands, _ in played] == [4, 3, 3]
+    assert len(refreshes) == 2  # before the second and third blocks: the first plays the start's
+    assert [registry for _, registry in played[1:]] == refreshes
+
+    trainer.train_iteration(refresh)
+    assert len(refreshes) == 5  # every block of a later iteration starts with a new pool
+
+    played.clear()
+    trainer.train_iteration()  # no refresh given: one block, whatever pool_refresh_hands says
+    assert [hands for hands, _ in played] == [10]
+
+
 def test_a_refresh_draws_the_whole_pool_again_and_loads_only_the_newcomers(tmp_path):
     from pokerlab.rl.train import refreshed_opponents
 

@@ -24,7 +24,7 @@ early_stop_min_iterations = 800  # never stop early before this iteration (nor b
 table_hands = 100       # hands a training table keeps the same players: the opponent statistics fill in over them
 concurrent_tables = 8   # tables played in turn, so a batch is not the same few opponents
 allin_runouts = 20      # a hand all-in before the river trains on its expected result over this many boards (0: the real chips)
-belief_oracle_mode = "mix"     # feature version 5, oracle guiding: how the true cards are given -- mix ((1-s)*range + s*true hand), swap
+belief_oracle_mode = "tilt"     # feature version 5, oracle guiding: how the true cards are given -- mix ((1-s)*range + s*true hand), swap
                                # (the true hand for some opponents), near (with probability s the range kept to the belief_oracle_near combos
                                # nearest the true hand); E8: mix and near ~+5 bb/100 at iteration 40 from scratch, swap nothing.
                                # The share s and how long it lasts are sweep axes: belief_oracle, belief_oracle_iterations in [starting-point]
@@ -87,8 +87,9 @@ raise_sizing = "bin"  # how the models size a raise when they play (rated sessio
                      # (the all-in stays a bin). The learner trains on bins either way.
 
 [opponent-pool]
-pool_models = 20
-pool_refresh_every = 2   # every this many iterations a run draws its whole opponent pool again from the store as it is now, with pool_top_share and pool_top_n (0: the pool drawn at the start stays all run)
+pool_models = 100           # models a worker holds at once (~15-25 MB each, in the worker and in every forked copy that seats them: 500 filled vm8/vm9 on 2026-12-07)
+pool_refresh_hands = 10000 # the pool is drawn again every this many hands, inside the iteration (blocks of hands): many models over an iteration, pool_models at a time. 0: off
+pool_refresh_every = 1   # every this many iterations a run draws its whole opponent pool again from the store as it is now, with pool_top_share and pool_top_n (0: the pool drawn at the start stays all run). Ignored while pool_refresh_hands is on
 
 [inheritance]
 parent_tiers = "5, 10, 100, all"   # Where a worker's parent comes from.
@@ -121,7 +122,7 @@ belief_oracle_iterations = 500  # the iterations over which belief_oracle falls 
 
 [sweep]
 inherit_weights = false           # false: every worker trains from scratch, taking only its parent's settings (the parent being the final model of a run from scratch too), so the sweep's gain is the settings' step alone. true: a worker resumes its parent's weights
-inherit_hyperparameters = false    # true: a worker perturbs its parent's settings (the sweep). false: every worker uses exactly [starting-point], no perturbation, no optimizer
+inherit_hyperparameters = true    # true: a worker perturbs its parent's settings (the sweep). false: every worker uses exactly [starting-point], no perturbation, no optimizer
 hp_multipliers = [0.8, 1.0, 1.3]
 sweep_optimizer = true    # true: steer the multipliers by Elo gained per unit of CPU (uniform until warmed up). false: uniform draw, the estimate is still logged
 sweep_explore = 0.35       # chance an axis is drawn uniformly anyway (keeps every effect measurable)

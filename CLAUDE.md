@@ -273,7 +273,14 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
     whole hand, else as its range; drawn once per opponent and hand) and `near` (with probability `s`
     its range is kept to the `NEAR_COMBOS` (64) combos nearest its true hand in `phi`, renormalised: a
     range that knows roughly what it holds), as many combos as `--belief-oracle-near` says: one count, or
-    four, one per street (preflop, flop, turn, river; `belief_inputs.near_combos`). **The share and the
+    four, one per street (preflop, flop, turn, river; `belief_inputs.near_combos`). `tilt` (2026-12-04, the
+    user's choice: an oracle whose vectors look like real ones) reweighs every opponent's range
+    `p(c) * exp(-lam * |phi(c) - phi(true)|^2)` with the smallest `lam` that brings its width to `(1 - s)` of the
+    range's (`belief.tilted_ranges`: a grid on log lam, then bisection; the width is not monotone in lam), so
+    every vector is a range the belief network could give, narrowed towards the true hand, and the share falls
+    for every opponent at once. Preflop the combos of the same hand in other suits share its `phi`, so the range
+    cannot narrow below them (width ~0.35 for an offsuit hand): its mean is then the true hand's. ~1.4 ms a
+    decision for the learner while the oracle is on (3 opponents). **Not measured** against `near`. **The share and the
     length are sweep axes** (`HP_AXES`, starting at 0.5 and 500 iterations in `[starting-point]`, the
     user's choice of 2026-11-18, mode `mix`): each lineage inherits and perturbs them, and every run,
     an inheriting one included, starts its own oracle afresh. **E8** (`checkpoints/studies/belief_ppo/e8`, belief v3, from
@@ -307,6 +314,17 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
     Every arm ends below the parent (as in P3). The fleet's lineages had drifted to
     `belief_oracle_iterations` 1098 on some workers, above the run's 1000 iterations: their final model
     is published with the oracle still on.
+    **E11** (`e11/`, 2026-12-07/08, from scratch with the fleet's settings of that day: version 5, belief v4,
+    residual 512x3, lr 1e-4 annealed, 2 epochs, styles, a 200-model pool drawn once per seed; 20,000 hands
+    an iteration, 300 iterations, 3 seeds; students rated against the anchors from 1500 on the same 300
+    sessions): `tilt` 0.5 falling to 0 at i150 against `off`. bb/100 at i25/50/75/100/150/200/250/300:
+    tilt -5.2/+7.7/+12.2/+18.0/+22.0/+25.6/+23.4/+25.6, off -21.3/+2.3/+6.4/+7.4/+13.4/+12.5/+19.0/+20.3;
+    paired by seed tilt - off +16.0/+5.4/+5.9/+10.5/+8.5/+13.1/+4.4/+5.3 (+-1.7 at i300), **every seed
+    ahead at every reading** (24 of 24). The oracle arm reaches at i150 (+22.0) what `off` reaches at i300
+    (+20.3), and in wall time too (~16.5 h against ~23.5 h, the six runs side by side on one machine,
+    though an iteration costs ~25% more while the oracle is on), and keeps ~+5 for 150 iterations after
+    it is gone. `off` was still rising at i300, tilt flat from i200: whether `off` catches up is not
+    measured. **E12** (`e12/`) is E11 in pure self-play (`--opponent-probability 0 --pool-models 0`).
   - **What the network is fed is what it was trained on**: the tokens are one function for the study
     and for play (`belief_inputs.action_tokens`; `studies/belief/belief_records.py` imports it), and
     the export drops the study's statistics columns, which multiplied zeros: on a real test session the
@@ -831,6 +849,22 @@ Target algorithm is **self-play PPO** (actor-critic). Requires the `rl` extra
   media ...` so the dashboard's `pool` column follows the field the run faces now. Cost measured:
   loading 20 models is ~1.5 s, against 30-50 s an iteration. A refresh does not touch a model's
   weights or any rating; it only changes who is drawn to sit opposite.
+  - **Or every N hands, inside the iteration** (`--pool-refresh-hands`, `pool_refresh_hands` in
+    `[opponent-pool]`, 10,000 since 2026-12-07, the user's choice; 0 = off; forwarded by
+    `poker-loop`; it takes the place of `pool_refresh_every`, which is then ignored).
+    `SelfPlayTrainer.train_iteration(refresh=)` collects the iteration's hands in blocks of at most
+    N (`train.hand_blocks`: as few as possible, sizes within one of each other, so no small
+    leftover block keeps 30 copies waiting on 3 tables) and calls `refresh` before every block but
+    the run's first; each block is its own `collect` (its own forks), and the critic and GAE are per
+    hand, so nothing else changes. One line an iteration, `pool refreshed: K draws of P in this
+    iteration ..., M distinct models`, then `pool rating:` over every model faced. **Why**: a large
+    `pool_models` is paid in memory -- every model is held by the worker and touched by every forked
+    copy that seats it. `pool_models = 500` (with `hands` 67,600 and 30 copies) put a worker at
+    11-16 GB and 22-30 GB with its copies, and on 2026-12-07 the OOM killer took one of vm9's
+    workers; with 20 models redrawn every 10,000 hands a worker and its 30 copies measured 4.5 GB and
+    an iteration of 26,000 hands still faced 51 distinct models. **A supervisor started before the
+    key existed refuses the file at its next generation** (unknown key: "tengo i valori
+    precedenti") and keeps its old values: restart it (`./run.sh kill`, `./run.sh start`).
 - **Rated sessions can be played by forked copies too** (`--session-workers N`,
   `session_workers` in `[fleet]`, default 1; `rl/forking.py::run_in_copies`). It covers every
   phase that plays sessions for a rating: the validation (`evaluate_against_pool`), the pass
@@ -2724,6 +2758,44 @@ decision's equities (same distribution, no information), the control every readi
   the mean. Not built: it means a replay of the street's betting per card, with the models.
 - **A separate teacher copies the student at its first use** (`Distiller.ready`): `poker-train`
   makes the critic, hence the teacher, before it loads the checkpoint it resumes from.
+
+## Oracle distillation (`studies/oracle_distill/`, 2026-12-07/08) -- a study, nothing in `src/` uses it
+
+Can what a model trained with the belief oracle knows be distilled into one without it? On-policy: the
+student (version 5, from scratch, no oracle) plays, and a frozen teacher labels every learner decision;
+the teacher's beliefs come from the student's own `BeliefReader` with the teacher's oracle
+(`--teacher-share`, `--teacher-mode mix|tilt`). Loss: PPO + beta `KL(teacher || student)` (forward, masked
+bins), beta falling linearly to 0 at `--beta-iterations`; `--ppo-weight 0` is imitation alone. Every shared
+writer is refused, as in `pi_distill`. `oracle_distill.py value` rates a model against the anchors at
+several oracle shares on the same sessions; `ratings` is `pi_distill`'s paired report. Tests in
+`tests/unit/test_study_oracle_distill.py`.
+
+- **Setup** (`checkpoints/studies/oracle_distill/`, `run.sh`, `run-tilt.sh`): teacher
+  `zebele-slaves-9-gen0022-w02-...-i0100` (the #1 of version 5 at iteration 100, oracle `mix` 1.0 -> 0.81
+  over those iterations; belief v3, 512/3/256/1 plain). Students 100 iterations of 10,000 hands, lr 3e-4, 5
+  epochs, seeds 301/302; rated at i50/i100 from 1500 on the same 200 sessions (seed 0).
+- **What the cards are worth to the teacher** (120 sessions, bb/100 over its no-oracle play, +12.7):
+  `mix` 0.81 +115, 1.0 +133; `tilt` 0.25 +82, 0.5 +106, 0.75 +114, 1.0 +119.
+- **Results, bb/100 against the anchors at i50 / i100** (teacher without oracle +16.7): `base` (PPO)
+  -4.3 / +9.6; `plain` (KL to the teacher without oracle) +16.4 / +17.5; `plain-pure` +15.7 / +14.9;
+  `oracle` (KL to the teacher at `mix` 1.0) +1.5 / **+22.3**; `oracle-pure` -21.8 / -21.0; `tilt25` +9.6 /
+  **+21.8**; `tilt50` +4.5 / **+22.0**. Seeds within 1-2 bb/100 of each other in every oracle arm.
+- **Reading.** Without the oracle the student copies the teacher (agreement 95-97%, KL ~0.05) and stops
+  at its level. Imitation of the teacher with the cards alone fails: the student cannot follow it (KL ~0.58
+  all run), strategy fusion. With PPO, every oracle arm starts slower (the more oracle, the slower) and ends
+  ~+4.5 above `plain` and ~+5 above the teacher, **whatever the oracle's amount** (tilt 0.25, tilt 0.5, mix
+  1.0 all +22). What they share is a teacher the student cannot match, which keeps its entropy high (0.40-0.49
+  at i100 against 0.19 for `base` and 0.16 for `plain`) until beta reaches 0. **Not controlled**: no placebo
+  arm (the teacher at share 1 fed another decision's true hand), so the gain may be the entropy and not
+  the cards -- in `pi_distill` E1 the placebo matched the real equities. Two seeds, 100 iterations, `base`
+  still rising fast at i100.
+- **The placebo** (`--teacher-placebo`): the teacher is fed the oracle at its share, but each opponent's
+  "true" hand is a random one of the cards the learner cannot see, kept for the hand (redrawn only if the
+  board takes one of its cards; seeded by the deal, so every forked copy differs). The same kind of vectors,
+  an equally unmatchable teacher, no information.
+- **The long run** (`long/`, `run-long.sh`, started 2026-12-08): 400 iterations of 20,000 hands, beta 1
+  falling to 0 at iteration 200 and then PPO alone, arms `base`, `plain`, `oracle` (mix 1.0), `tilt25`,
+  `placebo`, 2 seeds; rated at i100/200/300/400 on the same 200 sessions as above.
 
 ## Belief network (`studies/belief/`) -- the study behind feature version 5 (branch `v4`)
 

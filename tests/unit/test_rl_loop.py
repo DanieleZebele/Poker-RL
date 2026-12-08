@@ -473,7 +473,7 @@ def launch_args(tmp_path, **overrides):
         "sb": 1, "bb": 2, "lr": 3e-4, "device": "cpu",
         "hidden": 512, "num_layers": 3, "head_hidden": 256, "head_layers": 1, "critic_bins": 0, "equity_model": "e.pt", "feature_version": 3, "belief_model": "", "belief_oracle": 0.0, "belief_oracle_iterations": 0, "belief_oracle_mode": "mix", "belief_oracle_near": [64], "raise_sizing": "bin",
         "models_dir": tmp_path / "models",
-        "machine": "host-a", "pool_models": 20, "table_hands": 200, "concurrent_tables": 8, "allin_runouts": 20, "critic_runout": False, "style_share": 0.0, "style_spread": 0.5, "style_temperature_spread": 0.2, "style_jitter": 0.1, "style_scales": [1.0] * 5, "collect_workers": 1, "session_workers": 1, "pool_refresh_every": 0, "update_device": "same", "snapshot_every": 0, "snapshot_benchmark_sessions": 10, "lr_anneal_iterations": 0, "lr_anneal_final": 1e-5, "entropy_anneal_iterations": 0, "entropy_anneal_start": 0.1, "entropy_anneal_final": 0.0001, "pool_top_share": 0.5, "pool_top_n": 100,
+        "machine": "host-a", "pool_models": 20, "table_hands": 200, "concurrent_tables": 8, "allin_runouts": 20, "critic_runout": False, "style_share": 0.0, "style_spread": 0.5, "style_temperature_spread": 0.2, "style_jitter": 0.1, "style_scales": [1.0] * 5, "collect_workers": 1, "session_workers": 1, "pool_refresh_every": 0, "pool_refresh_hands": 0, "update_device": "same", "snapshot_every": 0, "snapshot_benchmark_sessions": 10, "lr_anneal_iterations": 0, "lr_anneal_final": 1e-5, "entropy_anneal_iterations": 0, "entropy_anneal_start": 0.1, "entropy_anneal_final": 0.0001, "pool_top_share": 0.5, "pool_top_n": 100,
         "ppo_epochs": 4, "clip_epsilon": 0.2, "eval_every": 10,
         "minibatch_size": 1024, "gae_lambda": 0.95, "value_coef": 0.5, "policy_max_grad_norm": 0.5,
         "k_schedule": "0:16, 100:2", "draw_tiers": "10, 100, 1000, all",
@@ -534,6 +534,7 @@ def test_a_worker_is_told_how_many_copies_collect_its_hands_and_how_its_entropy_
     assert value("--collect-workers") == "1"
     assert value("--session-workers") == "1"
     assert value("--pool-refresh-every") == "0"
+    assert value("--pool-refresh-hands") == "0"
     assert value("--update-device") == "same"
     assert value("--snapshot-every") == "0"
     assert value("--snapshot-benchmark-sessions") == "10"

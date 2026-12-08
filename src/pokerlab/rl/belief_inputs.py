@@ -48,8 +48,13 @@ NUM_COMBOS = 1326
 # How oracle guiding gives the learner the opponents' true cards (`rl/belief.py`, `--belief-oracle-mode`):
 # `mix` every vector `(1 - s) * range + s * true hand`; `swap` with probability `s` per opponent and hand
 # the true hand's vector, else the range's; `near` with probability `s` the range kept to the
-# `NEAR_COMBOS` combos nearest the true hand (in the encoder's space), else the whole range.
-ORACLE_MODES = ("mix", "swap", "near")
+# `NEAR_COMBOS` combos nearest the true hand (in the encoder's space), else the whole range; `tilt` every
+# range reweighed `p(c) * exp(-lam * |phi(c) - phi(true)|^2)`, lam chosen so its width is `(1 - s)` of the
+# range's: always a range the belief network could give, narrowed towards the true hand.
+ORACLE_MODES = ("mix", "swap", "near", "tilt")
+TILT_GRID = 24  # points of the grid on log(lam) the smallest lam reaching the width is looked for on
+TILT_STEPS = 10  # bisection steps between two points of that grid
+TILT_LOG_LAM = (-14.0, 10.0)  # the bracket of log(lam); squared distances in phi are 0..~130
 NEAR_COMBOS = 64  # the default of `--belief-oracle-near`
 
 

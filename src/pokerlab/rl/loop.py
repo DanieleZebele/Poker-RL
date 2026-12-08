@@ -996,6 +996,7 @@ def launch_worker(
         "--collect-workers", str(args.collect_workers),
         "--session-workers", str(args.session_workers),
         "--pool-refresh-every", str(args.pool_refresh_every),
+        "--pool-refresh-hands", str(args.pool_refresh_hands),
         "--update-device", args.update_device,
         "--lr", str(hp.lr),
         # Swept: the annealing curves.
@@ -1894,6 +1895,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="every this many iterations each worker draws its opponent pool again from the "
         "store as it is then, with --pool-top-share and --pool-top-n (0: the pool drawn at the "
         "start stays); forwarded to every worker",
+    )
+    parser.add_argument(
+        "--pool-refresh-hands", type=int, default=0,
+        help="each worker collects an iteration's hands in blocks of at most this many and "
+        "draws its opponent pool again before every block, holding only --pool-models models "
+        "at a time; takes the place of --pool-refresh-every (0: off); forwarded to every worker",
     )
     parser.add_argument(
         "--session-workers", type=int, default=1,

@@ -32,6 +32,8 @@ AREAS = (
     ("studies/player_embedding/", {"study"}),
     ("studies/belief/", {"study"}),
     ("studies/human_clone/", {"study"}),
+    ("studies/pi_distill/", {"study"}),
+    ("studies/oracle_distill/", {"study"}),
     ("run.sh", {"rl"}),
     ("config.toml", {"rl", "config"}),
 )

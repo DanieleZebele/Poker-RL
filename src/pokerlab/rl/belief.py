@@ -44,6 +44,9 @@ from pokerlab.rl.belief_inputs import (
     COMBO_CARDS,
     NUM_COMBOS,
     STATIC_DIM,
+    TILT_GRID,
+    TILT_LOG_LAM,
+    TILT_STEPS,
     TOKEN_DIM,
     MemoryHand,
     decision_question,
@@ -196,6 +199,38 @@ def load_belief_file(path: str | Path) -> dict[str, Any]:
 def belief_spec(saved: dict[str, Any]) -> dict[str, Any]:
     """What a model records of its belief network: the shape and the file's fingerprint."""
     return {**{key: int(saved["config"][key]) for key in CONFIG_KEYS}, "fingerprint": saved["fingerprint"]}
+
+
+def tilted_ranges(log_p: Tensor, phi: Tensor, true: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
+    """Each row's range reweighed towards its true hand, `p(c) * exp(-lam * |phi(c) - true|^2)`, with the
+    `lam` (one per row, by bisection on its log) that brings its width down to `target`; the range's
+    mean in `phi` and its width, as for any belief. Blocked combos stay at (almost) 0 since `log_p`
+    carries them so. The true hand is at distance 0, so a large `lam` tends to it alone (width 0)."""
+    distance = torch.cdist(true, phi).square()  # (rows, combos)
+    target = target + 1e-6  # a share of ~0 is the range itself, lam = 0
+
+    def tilt(lam: Tensor) -> tuple[Tensor, Tensor]:
+        log_q = torch.log_softmax(log_p - lam.unsqueeze(-1) * distance, dim=-1)
+        return log_q, -(log_q.exp() * log_q).sum(dim=-1) / LOG_COMBOS
+
+    # the width is not monotone in lam (a little lam can spread a peaked range), so the smallest lam
+    # that reaches the target: first on a grid, then by bisection between it and the point before
+    grid = torch.cat([torch.zeros(1, device=phi.device),
+                      torch.linspace(*TILT_LOG_LAM, TILT_GRID, device=phi.device).exp()])
+    widths = torch.stack([tilt(lam.expand(len(true)))[1] for lam in grid], dim=1)  # (rows, grid)
+    reached = widths <= target.unsqueeze(1)
+    reached[:, -1] = True
+    first = reached.float().argmax(dim=1)
+    high = grid[first]
+    low = grid[(first - 1).clamp(min=0)]
+    for _ in range(TILT_STEPS):
+        middle = (low + high) / 2
+        _, width = tilt(middle)
+        wide = width > target
+        low = torch.where(wide, middle, low)
+        high = torch.where(wide, high, middle)
+    log_q, width = tilt(high)
+    return log_q.exp() @ phi, width
 
 
 class BeliefReader:
@@ -354,6 +389,8 @@ class BeliefReader:
                 if mode == "mix":
                     mean = (1 - share) * mean + share * true
                     width = (1 - share) * width
+                elif mode == "tilt":
+                    mean, width = tilted_ranges(log_p, phi, true, (1 - share) * width)
                 else:
                     for row, told in enumerate(self._drawn(observation, targets, share)):
                         if not told:

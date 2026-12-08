@@ -16,6 +16,7 @@ STUDY_DIRS = (
     Path(__file__).resolve().parents[1] / "studies" / "player_embedding",
     Path(__file__).resolve().parents[1] / "studies" / "critic_loss",
     Path(__file__).resolve().parents[1] / "studies" / "pi_distill",
+    Path(__file__).resolve().parents[1] / "studies" / "oracle_distill",
     Path(__file__).resolve().parents[1] / "studies" / "belief",
     Path(__file__).resolve().parents[1] / "studies" / "human_clone",
 )

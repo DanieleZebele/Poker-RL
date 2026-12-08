@@ -206,6 +206,32 @@ def test_swap_gives_an_opponent_its_true_hand_or_its_range_for_the_whole_hand_an
         assert gap_near < gap_plain  # and its mean closer to the true hand
 
 
+def test_tilt_gives_a_range_narrowed_towards_the_true_hand_as_wide_as_the_share_says():
+    torch.manual_seed(4)
+    model = tiny_belief_model(hidden=16, num_layers=1)
+    kept: list = []
+    bank, _ = _play(model, hands=6, keep=kept)
+    observation, big_blind, plain = kept[-1]
+    true = {seat: (card_index(a), card_index(b)) for seat, (a, b) in bank.hole_cards.items()}
+    full = model.belief_reader()(observation, big_blind, (1.0, true, "mix", (64,)))
+    barely = model.belief_reader()(observation, big_blind, (1e-9, true, "tilt", (64,)))
+    for seat, vector in barely.items():
+        assert vector == pytest.approx(plain[seat], abs=1e-4)
+    for share in (0.3, 0.7):
+        tilted = model.belief_reader()(observation, big_blind, (share, true, "tilt", (64,)))
+        for seat, vector in tilted.items():
+            # as wide as the share says, unless the combos equivalent to the true hand (the same `phi`:
+            # suits do not matter preflop) are already all that is left
+            narrowed = vector[-1] == pytest.approx((1 - share) * plain[seat][-1], abs=1e-3)
+            assert narrowed or vector[:-1] == pytest.approx(full[seat][:-1], abs=1e-3)
+            gap = sum((a - b) ** 2 for a, b in zip(vector[:-1], full[seat][:-1], strict=True))
+            gap_plain = sum((a - b) ** 2 for a, b in zip(plain[seat][:-1], full[seat][:-1], strict=True))
+            assert gap < gap_plain
+    whole = model.belief_reader()(observation, big_blind, (1.0, true, "tilt", (64,)))
+    for seat, vector in whole.items():
+        assert vector[:-1] == pytest.approx(full[seat][:-1], abs=1e-3)
+
+
 def test_a_model_of_version_5_saves_and_comes_back_with_its_belief_network(tmp_path):
     torch.manual_seed(5)
     model = tiny_belief_model(hidden=16, num_layers=1)

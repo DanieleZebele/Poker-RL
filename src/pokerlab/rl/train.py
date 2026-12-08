@@ -121,6 +121,7 @@ from pokerlab.rl.rollout import (
     DEFAULT_CONCURRENT_TABLES,
     DEFAULT_TABLE_HANDS,
     CriticFns,
+    HandTrajectory,
     Opponent,
     OpponentPool,
     SelfPlayCollector,
@@ -291,6 +292,17 @@ def registry_opponents(
     return opponents
 
 
+def hand_blocks(total: int, block: int) -> list[int]:
+    """`total` hands split into as few blocks of at most `block` as possible, of sizes that
+    differ by at most one (67,600 at 10,000: seven of 9,657-9,658), so no block is a small
+    leftover that a few forked copies play while the rest wait. `block` <= 0 is one block."""
+    if block <= 0 or total <= block:
+        return [total]
+    count = -(-total // block)
+    base, extra = divmod(total, count)
+    return [base + 1] * extra + [base] * (count - extra)
+
+
 @dataclass(frozen=True)
 class TrainConfig:
     hands_per_iteration: int = 256
@@ -321,6 +333,10 @@ class TrainConfig:
     # The same for the sessions of a rated pass (`forking.run_in_copies`): the validation
     # here, and the passes of `benchmark.py` and `global_arena.py` the run ends with.
     session_workers: int = 1
+    # An iteration's hands are collected in blocks of at most this many, and the opponent pool
+    # is drawn again before every block but the run's first (`train_iteration(refresh=)`); 0 =
+    # one block, the pool changing only between iterations (`--pool-refresh-every`).
+    pool_refresh_hands: int = 0
     # How the pool models in the opponent seats are given a style (`rl/styles.py`).
     styles: StyleConfig = field(default_factory=StyleConfig)
     # There is deliberately no knob for seating the run's own past selves: a
@@ -408,6 +424,7 @@ class SelfPlayTrainer:
         )
         self._optimizer = torch.optim.Adam(self._model.parameters(), lr=self._ppo.learning_rate)
         self._iteration = 0
+        self._blocks_collected = 0
         self._value_diagnostics: ValueDiagnostics | None = None
 
         self._pool = OpponentPool(list(extra_opponents))
@@ -704,17 +721,34 @@ class SelfPlayTrainer:
             style_hands=self.style_hands,
         )
 
-    def train_iteration(self) -> dict[str, float]:
+    def train_iteration(self, refresh: Callable[[], None] | None = None) -> dict[str, float]:
+        """One iteration: collect `hands_per_iteration` hands, then one PPO update.
+
+        With `refresh` and `pool_refresh_hands` > 0 the hands are collected in blocks of at
+        most that many (`hand_blocks`), and `refresh` -- which draws the opponent pool again
+        and hands it to `refresh_opponents` -- is called before every block but the run's
+        first, so the opponents change every `pool_refresh_hands` hands while only one pool's
+        models are held at a time. The critic and the advantages are per hand, so collecting
+        in blocks changes nothing else."""
         self._iteration += 1
         self._collector.oracle_share = belief_oracle_at(self._train, self._iteration)
         self._collector.oracle_mode = self._train.belief_oracle_mode
         self._collector.oracle_near = self._train.belief_oracle_near
-        trajectories = self._collector.collect(
+        blocks = hand_blocks(
             self._train.hands_per_iteration,
-            gamma=self._train.gamma,
-            lam=self._train.lam,
-            workers=self._train.collect_workers,
+            self._train.pool_refresh_hands if refresh is not None else 0,
         )
+        trajectories: list[HandTrajectory] = []
+        for block in blocks:
+            if refresh is not None and self._blocks_collected > 0:
+                refresh()
+            trajectories.extend(self._collector.collect(
+                block,
+                gamma=self._train.gamma,
+                lam=self._train.lam,
+                workers=self._train.collect_workers,
+            ))
+            self._blocks_collected += 1
         # Before the update: these are the values the policy collected with.
         self._value_diagnostics = value_diagnostics(trajectories)
         batch = build_batch(trajectories, device=self._update_device)
@@ -946,7 +980,8 @@ def add_oracle_arguments(parser: argparse.ArgumentParser) -> None:
         "--belief-oracle-mode", choices=ORACLE_MODES, default=TrainConfig.belief_oracle_mode,
         help="how the true cards are given: mix (every vector (1 - s) * range + s * true hand), swap "
         "(with probability s an opponent is read as its true hand for the whole hand), near (with "
-        "probability s its range is kept to the combos nearest its true hand)",
+        "probability s its range is kept to the combos nearest its true hand), tilt (every range reweighed towards "
+        "its true hand until its width is (1 - s) of the range's)",
     )
     parser.add_argument(
         "--belief-oracle-near", type=int, nargs="+", default=list(TrainConfig.belief_oracle_near),
@@ -1740,6 +1775,13 @@ def build_parser() -> argparse.ArgumentParser:
         "stays for the whole run). Fleet-wide: read from config.toml, not swept",
     )
     parser.add_argument(
+        "--pool-refresh-hands", type=int, default=0,
+        help="collect each iteration's hands in blocks of at most this many and draw the "
+        "opponent pool again before every block, so only --pool-models models are held at a "
+        "time while the field changes every this many hands; takes the place of "
+        "--pool-refresh-every (0: off). Fleet-wide: read from config.toml, not swept",
+    )
+    parser.add_argument(
         "--session-workers", type=int, default=1,
         help="forked copies of the process that play the sessions of a rated pass at the same "
         "time -- the validation, the pass against the anchors, the cross-machine Elo passes "
@@ -2176,6 +2218,7 @@ def main() -> None:
             belief_oracle_near=tuple(args.belief_oracle_near),
             collect_workers=args.collect_workers,
             session_workers=args.session_workers,
+            pool_refresh_hands=args.pool_refresh_hands,
             styles=style_config_from_args(args),
             lam=args.gae_lambda,
         ),
@@ -2310,8 +2353,32 @@ def main() -> None:
         )
     live_members = list(registry.members.values())
     live_opponents = {opponent.label: opponent for opponent in archived}
+    # The pool drawn again every --pool-refresh-hands hands, inside the iteration: the trainer
+    # calls this before each block of hands. Only the models of the pool in use are held (the
+    # ones that left are freed here, and their pages handed back), so --pool-models sizes the
+    # memory and --pool-refresh-hands how often the field changes.
+    by_hands = args.pool_refresh_hands > 0 and args.pool_models > 0
+    faced: dict[str, float] = {}  # every model drawn in this iteration -> its rating
+    draws = 0
+
+    def refresh_by_hands() -> None:
+        nonlocal live_members, draws
+        live_members, opponents, live_registry = refreshed_opponents(
+            args, mix, live_opponents, draw_rng
+        )
+        trainer.refresh_opponents(opponents, live_registry)
+        release_free_memory()
+        draws += 1
+        faced.update((member.label, member.rating) for member in live_members)
+
+    first_iteration = True
     for _ in range(args.iterations):
-        if (
+        if by_hands:
+            faced.clear()
+            draws = 0
+            if first_iteration:  # the run's first block plays the pool drawn at the start
+                faced.update((member.label, member.rating) for member in live_members)
+        elif (
             args.pool_refresh_every > 0
             and args.pool_models > 0
             and trainer.iteration > 0
@@ -2333,7 +2400,21 @@ def main() -> None:
                     f"min {min(ratings):.0f} max {max(ratings):.0f}",
                     flush=True,
                 )
-        stats = trainer.train_iteration()
+        stats = trainer.train_iteration(refresh=refresh_by_hands if by_hands else None)
+        first_iteration = False
+        if by_hands and draws:
+            print(
+                f"pool refreshed: {draws} draws of {args.pool_models} in this iteration "
+                f"(every {args.pool_refresh_hands} hands at most), {len(faced)} distinct models",
+                flush=True,
+            )
+            # The usual line over every model the iteration faced, so the `pool` column of
+            # `--status` and the dashboard follows the field of the iteration just played.
+            print(
+                f"pool rating: media {statistics.fmean(faced.values()):.0f} "
+                f"min {min(faced.values()):.0f} max {max(faced.values()):.0f}",
+                flush=True,
+            )
         print(
             f"iter {int(stats['iteration']):4}  "
             f"reward {stats['reward_bb']:+7.2f} bb  "
